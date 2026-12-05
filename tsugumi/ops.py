@@ -69,7 +69,7 @@ class DecodeLinear:
     """y = x @ W for decode (M <= 32 rows). W given as torch [K, N] (ttnn orientation)."""
 
     def __init__(self, dev, w_kn, dtype, workers=None, in0_block_w=None, fidelity=None, cache_file=None, name="",
-                 shape=None, no_weight=False, in0_cores=None):
+                 shape=None, no_weight=False, in0_cores=None, in0_tune=True):
         K, N = w_kn.shape if w_kn is not None else shape
         self.K, self.N, self.name = K, N, name
         banks = dev.dram_grid_size().x
@@ -90,7 +90,9 @@ class DecodeLinear:
         self.w = None if no_weight else load_or_convert(dev, w_kn, dtype, self.wmem, cache_file, pad_n=self.Np)
         k_tiles = K // TILE
         tuned = False
-        if in0_cores is None and K <= 4096 and env("IN0_TUNE", "1") == "1":
+        # in0_tune=False: callers that need one input sharding for every linear of the same K (Inkling feeds them from
+        # one norm kernel) keep the generic grid
+        if in0_tune and in0_cores is None and K <= 4096 and env("IN0_TUNE", "1") == "1":
             # Small K (MoE / hidden 2048 models; the 27B's K are all >= 5120 and keep the old grid): the K loop costs
             # ~0.8us per in0 block, so use few in0 cores with wide blocks, but enough cores that each one's share of
             # N stays <= 12 tiles (scripts/bench_small_matmul.py --sweep, doc/12)

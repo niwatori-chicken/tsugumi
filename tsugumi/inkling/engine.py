@@ -246,7 +246,7 @@ class Engine(PrefillMixin):
         def lin(name, n, k, build):
             w = None if has_cache(cp(name), self.wdtype) else build().to(torch.bfloat16)
             return self._fp32acc(DecodeLinear(self.dev, w, self.wdtype, cache_file=cp(name), name=f"L{i}.{name}",
-                                              shape=(k, n)))
+                                              shape=(k, n), in0_tune=False))
 
         nq = NH * HD * 2 + NH * DR + NH
         d["Lq"] = lin("q", nq, H, lambda: torch.cat([
@@ -375,7 +375,7 @@ class Engine(PrefillMixin):
                 w = torch.zeros(H, cw, dtype=torch.bfloat16)
                 w[:, :part.shape[0]] = part.T.to(torch.bfloat16)
             self.lm_chunks.append(self._fp32acc(DecodeLinear(self.dev, w, self.wdtype, cache_file=cf,
-                                                             name=f"lm_head.{j}", shape=(H, cw))))
+                                                             name=f"lm_head.{j}", shape=(H, cw), in0_tune=False)))
         self.embed = self.ck.get_slice("embed.weight")
         self.embed_norm = self.w("embed_norm.weight")
 
