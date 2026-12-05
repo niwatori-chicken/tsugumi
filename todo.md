@@ -193,3 +193,7 @@
 - [ ] **7. 公開・文書化**
   - [x] リポジトリの公開 (2026-11-22、github.com/niwatori-chicken/tsugumi、v0.1.0)。
   - 開発記録 (TT-NN / Metalium の落とし穴、精度の切り分け手順) を記事・文献としてまとめる。素材は doc/11。
+
+- [ ] **8. Inkling 2 Mini を P100A (DRAM 7 バンク) で動かす** (2026-12-05、後回しとユーザー判断)
+  - `tsugumi/inkling/moe_kernel.py:98` の expert 重みの並べ替えが DRAM 8 バンク (P150A) 決め打ちで、P100A では読み込み時に TT_FATAL (shard core (7, 0) has no DRAM bank)。`dev.dram_grid_size()` から取る形に直す。
+  - 直したら `scripts/inkling_check.py --traced --gen 32` で、moe-probe 由来の `in0_tune` を切った状態 (Inkling 側は `in0_tune=False`) の確認も。
