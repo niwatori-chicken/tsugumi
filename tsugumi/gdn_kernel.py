@@ -274,7 +274,11 @@ class GDNConvKernel:
             kd("gdn_conv_reader.cpp", r_ct, [t.buffer_address() for t in ins], ttnn.ReaderConfigDescriptor()),
             kd("gdn_conv_writer.cpp", w_ct, [t.buffer_address() for t in (HC, OUT, GE_, BE_)],
                ttnn.WriterConfigDescriptor()),
-            kd("gdn_conv_compute.cpp", [self.Ct, self.nc, self.nab], [], self.ccfg),
+            ttnn.KernelDescriptor(  # INP_FLOAT32: the SFPU softplus / exp take their fp32 (not bf16-accurate) paths
+                kernel_source=os.path.join(KDIR, "gdn_conv_compute.cpp"),
+                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=self.cores,
+                compile_time_args=[self.Ct, self.nc, self.nab], common_runtime_args=[],
+                defines=dfs + [("INP_FLOAT32", "1")], config=self.ccfg),
         ], cbs=self.cbs)
         outs = [OUT] + ([GE, BE] if self.nab else [])
         io = []
