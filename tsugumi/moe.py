@@ -205,11 +205,13 @@ class MoEDecode:
     def __call__(self, x):
         """T-row decode: x [1,1,32,H] (residual layout) -> [1,1,32,Np(H)] L1."""
         r = ttnn.to_memory_config(self.router(x, out_mem=None), _L1)  # [1,1,32,Np]: E logits, shared gate, pad
-        logits = ttnn.slice(r, (0, 0, 0, 0), (1, 1, 32, self.E), memory_config=_L1)
         sg = ttnn.slice(r, (0, 0, 0, self.E), (1, 1, 32, self.E + 1), memory_config=_L1)
+        if self.routed and self.impl == "C" and env("MOE_DEC", "kernel") != "host":
+            return self._call_c(x, r, sg)  # the kernels take the top k of r's logit columns themselves
+        logits = ttnn.slice(r, (0, 0, 0, 0), (1, 1, 32, self.E), memory_config=_L1)
         ttnn.deallocate(r)
         if self.routed and self.impl == "C":
-            return self._call_c(x, logits, sg)
+            return self._call_c_host(x, logits, sg)
         R = self._route(logits, _L1)
         ttnn.deallocate(logits)
         s = self.shared(x)  # [1,1,32,Np(H)] L1
@@ -248,25 +250,20 @@ class MoEDecode:
         ttnn.deallocate(R)
         return out
 
-    def _call_c(self, x, logits, sg):
-        """T-row decode, routed experts by kernels/moe_dec_*.cpp (tsugumi/moe_dec.py): device topk, the kernels list
-        the experts themselves, so the whole step stays in the trace. T = the engine's current mode (rows)."""
-        if env("MOE_DEC", "kernel") == "host":
-            return self._call_c_host(x, logits, sg)
+    def _call_c(self, x, r, sg):
+        """T-row decode, routed experts by kernels/moe_dec_*.cpp (tsugumi/moe_dec.py): r = the router output (L1
+        interleaved; the kernels take the top k and the routing weights of its logit columns, and list the experts
+        themselves), so the whole step stays in the trace. T = the engine's current mode (rows)."""
         from .moe_dec import MoEDecodeExperts
         T = self.eng.T
         me = self.dec.get(T)
         if me is None:
             me = self.dec[T] = MoEDecodeExperts(self.dev, self.H, self.I, self.E, self.k, T)
-        val, idx = ttnn.topk(logits, k=self.k, dim=-1, largest=True, sorted=True)
-        ttnn.deallocate(logits)
-        wts = ttnn.softmax(val, dim=-1, compute_kernel_config=self.ck)  # == softmax over all, renormalized on top k
-        ttnn.deallocate(val)
         xi = ttnn.to_memory_config(x, _L1)  # the kernels read interleaved tensors
-        r = me(xi, idx, wts, self.w_gu, self.w_dn)
+        ro = me(xi, r, self.w_gu, self.w_dn)
         ttnn.deallocate(xi)
-        ttnn.deallocate(idx)
-        ttnn.deallocate(wts)
+        ttnn.deallocate(r)
+        r = ro
         s = self.shared(x)
         if s.shape[-1] != self.H:
             s2 = ttnn.slice(s, (0, 0, 0, 0), (1, 1, 32, self.H), memory_config=_L1)

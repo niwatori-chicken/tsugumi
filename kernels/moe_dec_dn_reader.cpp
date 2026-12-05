@@ -2,8 +2,8 @@
 // column tiles (c % (Nt/NN))*NN.. for the slots s = g mod G, g = c / (Nt/NN) (cores with g >= G idle), and streams,
 // for each of its slots, the slot's Kt row tiles of A and the [Kt, NN] slice of Wd[u_s]; the compute accumulates
 // them in dst, and group g's partial sum goes to row tile g of P [G*32, H] (the caller sums the G row tiles).
-// CT: 0 Kt (tiles of I), 1 Nt (tiles of H), 2 NN, 3 T, 4 KS, 5 E, 6 W tile bytes, 7 DBG, 8 G, accessors A, W, IDX.
-// common RT: 0 addr A, 1 addr W, 2 addr IDX.  CBs: 0 A, 1 W, 4 meta (number of slots of this core, 0xFFFFFFFF: idle), 5 scratch.
+// CT: 0 Kt (tiles of I), 1 Nt (tiles of H), 2 NN, 3 T, 4 KS, 5 E, 6 W tile bytes, 7 DBG, 8 G, accessors A, W, ROUTE.
+// common RT: 0 addr A, 1 addr W, 2 addr ROUTE (page 0, uint16: U, then the U experts; written by the gate/up kernel).  CBs: 0 A, 1 W, 4 meta (number of slots of this core, 0xFFFFFFFF: idle), 5 scratch.
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
@@ -42,8 +42,9 @@ void kernel_main() {
     ci.reserve_back(1);
     noc.async_read(sI, ci, 2048, {.page_id = 0}, {.offset_bytes = 0});
     noc.async_read_barrier();
-    uint16_t u[T * KS < E ? T * KS : E];
-    const uint32_t U = moe_union<T, KS, E>(reinterpret_cast<volatile uint16_t*>(ci.get_write_ptr()), u);
+    volatile uint16_t* rp = reinterpret_cast<volatile uint16_t*>(ci.get_write_ptr());
+    const uint32_t U = rp[0];
+    volatile uint16_t* u = rp + 1;
     cm.reserve_back(1);
     reinterpret_cast<volatile uint32_t*>(cm.get_write_ptr())[0] = U > g ? (U - g + G - 1) / G : 0;
     cm.push_back(1);
