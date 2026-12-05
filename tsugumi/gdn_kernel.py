@@ -198,3 +198,88 @@ class GDNFusedKernel:
         ]
         ttnn.generic_op(ins + [OUT], ttnn.ProgramDescriptor(kernels=kd, cbs=self.cbs))
         return OUT
+
+
+class GDNConvKernel:
+    """Short conv of a T-row step in one op (kernels/gdn_conv_*.cpp): conv history update, the Kc=4 taps and SiLU,
+    and Bp <- B. Replaces the concat / selection-matmul / mac chain (15 small ops). With abt (the column tile of the
+    a/b logits in Y) and nab (their tiles), one more core computes the gates too: GE = exp(softplus(a + dt_bias) *
+    -exp(A_log)) and BE = sigmoid(b) (7 more ops).
+
+    HM [1,1,32,64] m_hist, SH [1,1,32,256] the 4 shift matrices side by side, HC / BP [1,1,32,C] history and previous
+    block (updated in place), Y [1,1,32,>=C] in-projection output (columns 0..C-1 = this block), TAPS [1,1,128,C]
+    (rows j*32.. = tap j in every row), BIAS / COEF [1,1,32,nab*32] fp32 (every row the same). Returns OUT [1,1,32,C]
+    bf16 L1 interleaved (and GE, BE [1,1,32,nab*32] fp32 L1)."""
+
+    def __init__(self, dev, C, abt=0, nab=0):
+        self.dev, self.C, self.Ct, self.abt, self.nab = dev, C, C // 32, abt, nab
+        g = dev.compute_with_storage_grid_size()
+        self.gx = g.x
+        self.nc = g.x * g.y - (1 if nab else 0)  # conv cores; the gate core is the next one
+        self.cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(g.x - 1, g.y - 1))])
+        bf = lambda i, n: ttnn.CBDescriptor(total_size=n * 2048, core_ranges=self.cores, format_descriptors=[
+            ttnn.CBFormatDescriptor(buffer_index=i, data_format=ttnn.bfloat16, page_size=2048)])
+        self.cbs = [bf(0, 10), bf(1, 2), bf(2, 2), bf(3, 2), bf(4, 8), bf(5, 1), bf(6, 2), bf(7, 2)]
+        if nab:
+            self.cbs += [bf(8, nab)] + [_cb(i, nab, self.cores) for i in (9, 10, 11, 12)]
+        self.ccfg = ttnn.ComputeConfigDescriptor()
+        self.ccfg.math_fidelity = ttnn.MathFidelity.HiFi4
+        self.ccfg.fp32_dest_acc_en = True
+        self.ccfg.math_approx_mode = False
+        utd = [ttnn.UnpackToDestMode.Default] * 64
+        utd[9] = utd[10] = ttnn.UnpackToDestMode.UnpackToDestFp32  # bias / coef keep full fp32
+        self.ccfg.unpack_to_dest_mode = utd
+
+    @staticmethod
+    def make_taps(dev, taps):
+        """taps [C, 4] -> [1,1,128,C] bf16 (tap j in rows j*32 .. j*32+31)."""
+        import torch
+
+        t = taps.float().T.contiguous()  # [4, C]
+        return ttnn.from_torch(t[:, None, :].expand(4, 32, t.shape[1]).reshape(1, 1, 128, -1).to(torch.bfloat16),
+                               dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev)
+
+    @staticmethod
+    def make_rows(dev, v, width):
+        """v [n] -> [1,1,32,width] fp32, every row = v (zero-padded)."""
+        import torch
+
+        t = torch.zeros(1, 1, 32, width)
+        t[..., :v.numel()] = v.float()[None, None, None]
+        return ttnn.from_torch(t, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=dev)
+
+    def __call__(self, HM, SH, HC, BP, Y, TAPS, BIAS=None, COEF=None):
+        L1 = ttnn.L1_MEMORY_CONFIG
+        OUT = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, 32, self.C]), ttnn.bfloat16, ttnn.TILE_LAYOUT,
+                                             self.dev, L1)
+        GE = BE = None
+        if self.nab:
+            sh = ttnn.Shape([1, 1, 32, self.nab * 32])
+            GE = ttnn.allocate_tensor_on_device(sh, ttnn.float32, ttnn.TILE_LAYOUT, self.dev, L1)
+            BE = ttnn.allocate_tensor_on_device(sh, ttnn.float32, ttnn.TILE_LAYOUT, self.dev, L1)
+        if BIAS is None:  # placeholders without the gates (never read)
+            BIAS = COEF = HM
+        GE_, BE_ = (GE, BE) if self.nab else (OUT, OUT)
+        acc = lambda t: ttnn.TensorAccessorArgs(t).get_compile_time_args()
+        ins = [HM, SH, HC, BP, Y, TAPS, BIAS, COEF]
+        r_ct = [self.Ct, self.nc, self.abt, self.nab]
+        for t in ins:
+            r_ct += acc(t)
+        w_ct = [self.Ct, self.nc, self.nab] + acc(HC) + acc(OUT) + acc(GE_) + acc(BE_)
+        dfs = [("GRID_X", str(self.gx))]
+        kd = lambda src, ct, rt, cfg: ttnn.KernelDescriptor(
+            kernel_source=os.path.join(KDIR, src), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=self.cores, compile_time_args=ct, common_runtime_args=rt, defines=dfs, config=cfg)
+        prog = ttnn.ProgramDescriptor(kernels=[
+            kd("gdn_conv_reader.cpp", r_ct, [t.buffer_address() for t in ins], ttnn.ReaderConfigDescriptor()),
+            kd("gdn_conv_writer.cpp", w_ct, [t.buffer_address() for t in (HC, OUT, GE_, BE_)],
+               ttnn.WriterConfigDescriptor()),
+            kd("gdn_conv_compute.cpp", [self.Ct, self.nc, self.nab], [], self.ccfg),
+        ], cbs=self.cbs)
+        outs = [OUT] + ([GE, BE] if self.nab else [])
+        io = []
+        for t in ins + outs:  # without the duplicate placeholders
+            if all(t is not u for u in io):
+                io.append(t)
+        ttnn.generic_op(io, prog)
+        return (OUT, GE, BE) if self.nab else OUT

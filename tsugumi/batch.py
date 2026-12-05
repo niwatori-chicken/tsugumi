@@ -54,6 +54,7 @@ class BatchShared:
         bf = lambda t: ttnn.from_torch(t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev)
         self.m_hist = bf(bm.hist_matrix([0] * lanes))
         self.m_shift = [bf(bm.shift_matrix(lanes, j)) for j in range(4)]
+        self.m_shift_all = bf(torch.cat([bm.shift_matrix(lanes, j) for j in range(4)], dim=-1))  # GDNConvKernel
         from .gdn_kernel import GDNFusedKernel
 
         self.idx = GDNFusedKernel.make_idx(dev, 0)

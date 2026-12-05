@@ -39,6 +39,10 @@ class MoEDecodeExperts:
         self.ck.fp32_dest_acc_en = True
         self.ck.math_approx_mode = False
         self.wtb = 576  # bfp4_b tile
+        self.cck = ttnn.ComputeConfigDescriptor()  # combine: fp32 dst, exact sigmoid
+        self.cck.math_fidelity = ttnn.MathFidelity.HiFi4
+        self.cck.fp32_dest_acc_en = True
+        self.cck.math_approx_mode = False
         self.sck = ttnn.WormholeComputeKernelConfig(math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False,
                                                     fp32_dest_acc_en=True, packer_l1_acc=True)
         # top k in the kernel (every core, every row: ~4-6 us a row on the RISC-V) only for small T; larger T use
@@ -101,10 +105,31 @@ class MoEDecodeExperts:
         ttnn.generic_op([A, w_dn, self.route, out], prog)
         return out
 
-    def __call__(self, x, lg, w_gu, w_dn, out_mem=_L1):
+    def combine(self, P, S, R, out_mem=_L1):
+        """sum of the G partial sums of P [G*32, H] + S * sigmoid(R[:, E]) in one op (kernels/moe_dec_comb_*.cpp).
+        S [1,1,32,>=H] shared expert output, R the router output (shared gate logit in column E)."""
+        Nt = self.H // 32
+        assert self.E % 32 == 0 and Nt <= self.nc
+        OUT = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, 32, self.H]), ttnn.bfloat16, ttnn.TILE_LAYOUT,
+                                             self.dev, out_mem)
+        acc = lambda t: ttnn.TensorAccessorArgs(t).get_compile_time_args()
+        r_ct = [Nt, self.G, self.E // 32] + acc(P) + acc(S) + acc(R)
+        cbs = [self._cb(0, 1, ttnn.bfloat16, 2048), self._cb(1, 1, ttnn.bfloat16, 2048),
+               self._cb(2, self.G, ttnn.bfloat16, 2048), self._cb(3, 1, ttnn.bfloat16, 2048),
+               self._cb(4, 1, ttnn.bfloat16, 2048)]
+        prog = ttnn.ProgramDescriptor(kernels=[
+            self._kernel("moe_dec_comb_reader.cpp", r_ct, [t.buffer_address() for t in (P, S, R)],
+                         ttnn.ReaderConfigDescriptor()),
+            self._kernel("moe_dec_comb_writer.cpp", [Nt] + acc(OUT), [OUT.buffer_address()],
+                         ttnn.WriterConfigDescriptor()),
+            self._kernel("moe_dec_comb_compute.cpp", [Nt, self.G], [], self.cck)], cbs=cbs)
+        ttnn.generic_op([P, S, R, OUT], prog)
+        return OUT
+
+    def __call__(self, x, lg, w_gu, w_dn, out_mem=_L1, shared=None):
         """x [1,1,32,H] bf16 TILE interleaved (rows >= T ignored), lg [1,1,32,>=E] bf16 TILE interleaved (router
         output: logits in columns 0..E-1, the rest ignored) -> routed experts' output [1,1,32,H] bf16 TILE (rows >= T
-        zero)."""
+        zero). shared: the shared expert's output S; then the result is routed + S * sigmoid(lg[:, E]) (combine)."""
         A = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, self.Umax * 32, self.I]), ttnn.bfloat16,
                                            ttnn.TILE_LAYOUT, self.dev, self.a_mem)
         if self.route_in:
@@ -123,6 +148,10 @@ class MoEDecodeExperts:
                                            self.dev, out_mem)
         self.down(A, w_dn, P)
         ttnn.deallocate(A)
+        if shared is not None:
+            out = self.combine(P, shared, lg, out_mem)
+            ttnn.deallocate(P)
+            return out
         out = ttnn.slice(P, (0, 0, 0, 0), (1, 1, 32, self.H), memory_config=out_mem)
         for g in range(1, self.G):
             p = ttnn.slice(P, (0, 0, g * 32, 0), (1, 1, (g + 1) * 32, self.H), memory_config=out_mem)

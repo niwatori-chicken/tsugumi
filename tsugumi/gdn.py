@@ -10,7 +10,8 @@ from models.experimental.gated_attention_gated_deltanet.tt.ttnn_delta_rule_ops i
     recurrent_gated_delta_rule_decode_ttnn,
 )
 
-from .gdn_kernel import GDNFusedKernel
+from .env import env
+from .gdn_kernel import GDNConvKernel, GDNFusedKernel
 from .ops import DecodeLinear, has_cache
 
 _L1 = ttnn.L1_MEMORY_CONFIG
@@ -72,8 +73,18 @@ class GDNDecode:
         self._norm_w_host = w.norm.float().clone()
         self.fused_consts = GDNFusedKernel.make_consts(dev, self._norm_w_host, 1)
         nv = self.Nv
+        self.conv_k = None
         self.ab_bias = row(torch.cat([w.dt_bias.float(), torch.zeros(nv)]), ttnn.float32)
         self.ab_coef = row(torch.cat([-w.A_log.float().exp(), torch.zeros(nv)]), ttnn.float32)
+        if self.Kc == 4 and env("GDN_CONV_KERNEL", "1") == "1":  # T-row modes: the short conv (and gates) in one op
+            self.taps4 = GDNConvKernel.make_taps(dev, taps)
+            zd = self.qkv_dim + self.vd
+            nab = 2 * nv // 32 if (2 * nv) % 32 == 0 and zd % 32 == 0 else 0
+            self.conv_k = GDNConvKernel(dev, self.qkv_dim, abt=zd // 32, nab=nab)
+            if nab:
+                self.ab_bias_full = GDNConvKernel.make_rows(dev, torch.cat([w.dt_bias.float(), torch.zeros(nv)]), nab * 32)
+                self.ab_coef_full = GDNConvKernel.make_rows(dev, torch.cat([-w.A_log.float().exp(), torch.zeros(nv)]),
+                                                            nab * 32)
         self.norm_w = ttnn.from_torch(
             w.norm.reshape(1, -1).to(torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev
         )
@@ -203,6 +214,33 @@ class GDNDecode:
         Hc, Bp, snap = (self.Hc_b, self.Bp_b, self.snap_b) if sh.batch else (self.Hc, self.Bp, self.snap)
         y = self.w_in(x, out_mem=_L1)
         qd, zd, nv = self.qkv_dim, self.qkv_dim + self.vd, self.Nv
+        if self.conv_k is not None and self.conv_k.nab:
+            conv, ge, be = self.conv_k(sh.m_hist, sh.m_shift_all, Hc, Bp, y, self.taps4, self.ab_bias_full,
+                                       self.ab_coef_full)
+        else:
+            if self.conv_k is not None:
+                conv = self.conv_k(sh.m_hist, sh.m_shift_all, Hc, Bp, y, self.taps4)
+            else:
+                conv = self._conv_spec(y, sh, Hc, Bp)
+            ab = ttnn.typecast(ttnn.slice(y, (0, 0, 0, zd), (1, 1, 32, zd + 2 * nv), memory_config=_L1), ttnn.float32)
+            u = ttnn.add(ab, self.ab_bias, memory_config=_L1)
+            ttnn.deallocate(ab)
+            ge = ttnn.exp(ttnn.multiply(ttnn.softplus(u, memory_config=_L1), self.ab_coef, memory_config=_L1),
+                          memory_config=_L1)
+            be = ttnn.sigmoid(u, memory_config=_L1)
+            ttnn.deallocate(u)
+        o = self.kern_T[sh.key](conv, y, ge, be, self.consts_by_T[sh.key], snap, sh.idx)
+        ttnn.deallocate(conv)
+        ttnn.deallocate(ge)
+        ttnn.deallocate(be)
+        ttnn.deallocate(y)
+        out = self.w_out(o, out_mem=_L1)
+        ttnn.deallocate(o)
+        return out
+
+    def _conv_spec(self, y, sh, Hc, Bp):
+        """Short conv of a T-row step with ttnn ops (GDN_CONV_KERNEL=0)."""
+        qd = self.qkv_dim
         B = ttnn.slice(y, (0, 0, 0, 0), (1, 1, 32, qd), memory_config=_L1)
         cat = ttnn.concat([Hc, Bp], dim=2, memory_config=_L1)
         hn = ttnn.matmul(sh.m_hist, cat, memory_config=_L1, compute_kernel_config=sh.sel_ck)
@@ -219,21 +257,7 @@ class GDNDecode:
         conv = ttnn.silu(conv, memory_config=_L1)
         ttnn.copy(B, Bp)
         ttnn.deallocate(B)
-        ab = ttnn.typecast(ttnn.slice(y, (0, 0, 0, zd), (1, 1, 32, zd + 2 * nv), memory_config=_L1), ttnn.float32)
-        u = ttnn.add(ab, self.ab_bias, memory_config=_L1)
-        ttnn.deallocate(ab)
-        ge = ttnn.exp(ttnn.multiply(ttnn.softplus(u, memory_config=_L1), self.ab_coef, memory_config=_L1),
-                      memory_config=_L1)
-        be = ttnn.sigmoid(u, memory_config=_L1)
-        ttnn.deallocate(u)
-        o = self.kern_T[sh.key](conv, y, ge, be, self.consts_by_T[sh.key], snap, sh.idx)
-        ttnn.deallocate(conv)
-        ttnn.deallocate(ge)
-        ttnn.deallocate(be)
-        ttnn.deallocate(y)
-        out = self.w_out(o, out_mem=_L1)
-        ttnn.deallocate(o)
-        return out
+        return conv
 
     def forward_decode_fused(self, x):
         """T=1 decode with the fused post-conv kernel. x [1,1,32,H] (row 0 valid)."""

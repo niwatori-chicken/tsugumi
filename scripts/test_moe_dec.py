@@ -36,7 +36,7 @@ try:
         logits (softmax weights not far from uniform), rows >= T random."""
         g = torch.Generator().manual_seed(t0)
         L = torch.randn(32, E + 32, generator=g) * 0.5 - 1.5
-        L[:, E:] = 50.0  # must be ignored
+        L[:, E + 1:] = 50.0  # must be ignored (column E: the shared expert's gate logit, used by combine)
         for t in range(T):
             for j, e in enumerate(routes[t0 + t].tolist()):
                 L[t, e] = 4.0 - 0.37 * j
@@ -77,6 +77,18 @@ try:
         print(f"  T={T} eager: PCC {torch.corrcoef(torch.stack([got0.flatten(), r0.flatten()]))[0, 1].item():.5f}",
               flush=True)
         ttnn.deallocate(state["out"])
+        # combine: routed + shared * sigmoid(gate logit) in one op (shared output padded wider than H, like the real one)
+        Sh = (torch.randn(32, H + 640, generator=g) * 0.5).bfloat16()
+        St = ttnn.from_torch(Sh.reshape(1, 1, 32, H + 640), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+                             device=dev, memory_config=ttnn.L1_MEMORY_CONFIG)
+        oc = me(x, lg, w_gu, w_dn, shared=St)
+        Lb = logits_for(0, T).bfloat16().float()
+        rc = r0 + Sh[:T, :H].float() * torch.sigmoid(Lb[:T, E:E + 1])
+        gc = ttnn.to_torch(oc).reshape(32, H).float()[:T]
+        print(f"  T={T} combine: PCC {torch.corrcoef(torch.stack([gc.flatten(), rc.flatten()]))[0, 1].item():.5f} "
+              f"maxerr {(gc - rc).abs().max().item():.3e}", flush=True)
+        ttnn.deallocate(oc)
+        ttnn.deallocate(St)
         tid = ttnn.begin_trace_capture(dev, cq_id=0)
         step()
         ttnn.end_trace_capture(dev, tid, cq_id=0)

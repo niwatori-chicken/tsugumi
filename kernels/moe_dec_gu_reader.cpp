@@ -89,8 +89,8 @@ void kernel_main() {
         rp[1 + i] = u[i];
     }
     if (core == 0) {
-        noc.async_write(cr, sR, 2048, {.offset_bytes = 0}, {.page_id = 0});
-        noc.async_write_barrier();
+        noc_async_write(cr.get_write_ptr(), sR.get_noc_addr(0), 2048);  // reserved page: explicit source address
+        noc_async_write_barrier();
     }
     cr.push_back(1);
     uint16_t qs[128];

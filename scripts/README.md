@@ -34,6 +34,7 @@
 | `test_gdn.py` | GDN のデコード (T=1) を HF の逐次再帰と比較 (乱数の重み) |
 | `test_gdn_kernel.py` | GDN の再帰カーネル (自作) を torch fp32 と比較 |
 | `test_gdn_fused.py T [steps]` | 融合 GDN カーネル (conv 以降) を torch と比較 |
+| `test_gdn_conv.py [T=4] [C=8192] [steps=6]` | GDN の短い畳み込み + ゲート計算のカーネル (`GDNConvKernel`、T 行モード) を torch と比較。受理数をランダムに変えて何ステップか回し、履歴 (Hc / Bp) が完全一致するかも見る |
 | `test_attn_spec.py T N [chunked]` | attention 層: T=1 の逐次デコードと T 行のページ KV 経路を比較 (層 3 の実重み) |
 | `test_kv_bfp8.py [max_seq]` | bfp8 の KV: 書き込みカーネルがホストの変換とビット単位で一致すること (タイル・ブロック境界、シャッフルしたページ表)、bfp8 の KV での GQA アテンション |
 | `test_gqa.py [max_seq]` | GQA split-K アテンション (自作) を torch と比較 (物理ブロックをシャッフルしたページ表で) |
