@@ -354,6 +354,9 @@ class Qwen35Engine:
             L["mlp"] = make_mlp(dev, sd, p + "mlp.", self.H, tc, prec, c + ".mlp")
             self.layers.append(L)
             log(f"loaded layer {i + 1}/{len(self.layer_types)} ({lt}), {time.time() - t0:.0f}s")
+        for L in self.layers:
+            if hasattr(L["mlp"], "eng"):  # MoE: decode kernels sized by the current mode's rows
+                L["mlp"].eng = self
         self.final_norm = norm_w(LM_PREFIX + "norm.weight")
         # lm_head split in chunks (DRAM-sharded matmul needs a bounded per-core N)
         self.lm_chunks = []
@@ -555,6 +558,8 @@ class Qwen35Engine:
             else:
                 prec, cache = self.prec, self.cache_dir
             self.mtp = MTPHead(self, prec, cache, draft_lm_bfp8=(mp == "bfp8"))
+            if hasattr(self.mtp.mlp, "eng"):
+                self.mtp.mlp.eng = self
             self.mtp.init_spec(T)
         self.h_last = None
         self.use_T(T)

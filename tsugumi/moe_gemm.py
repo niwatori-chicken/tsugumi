@@ -21,8 +21,8 @@ class MoEGemm:
         assert self.Nt % NN == 0
         g = dev.compute_with_storage_grid_size()
         self.coords = [(x, y) for y in range(g.y) for x in range(g.x)]
-        self.cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(x, y), ttnn.CoreCoord(x, y))
-                                        for x, y in self.coords])
+        # one rectangle (not one range per core): binaries and CB configs go out as one multicast
+        self.cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(g.x - 1, g.y - 1))])
         self.wtb = 576  # bfp4_b tile
         cb = lambda i, n, dt, ps: ttnn.CBDescriptor(total_size=n * ps, core_ranges=self.cores, format_descriptors=[
             ttnn.CBFormatDescriptor(buffer_index=i, data_format=dt, page_size=ps)])

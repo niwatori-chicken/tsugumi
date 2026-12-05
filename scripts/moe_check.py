@@ -3,7 +3,8 @@ teacher-forced next-token argmax over decode_seqs texts, through the large-T pre
 T-row verify mode, compared with the CPU bf16 model's argmax (/mnt/HDD/eval/mtp_hid_q36.pt). Also times one
 prefill chunk.
 
-  python scripts/moe_check.py [MODEL_DIR=/mnt/HDD/Qwen36_35BA3B] [--names "ja prose,code py"] [--decode 64]"""
+  python scripts/moe_check.py [MODEL_DIR=/mnt/HDD/Qwen36_35BA3B] [--names "ja prose,code py"] [--decode 64] [--trace]
+--trace: capture the T-row mode's trace first (decode as in the server)."""
 import os as _os, sys as _sys
 _sys.path.insert(0, _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))  # repo root, for `import tsugumi`
 import os
@@ -30,6 +31,8 @@ try:
     print(f"engine up in {time.time() - t0:.0f}s", flush=True)
     eng.init_spec(4, mtp=False)
     eng.init_large_prefill(2048)
+    if "--trace" in sys.argv:  # T-row mode from its trace (the routed experts' decode kernels inside it)
+        eng.capture_all()
     for name in NAMES:
         s = ref["names"].index(name)
         ids, p0, pred = ref["ids"][s].tolist(), ref["n_prompt"][s], ref["pred"][s]

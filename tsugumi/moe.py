@@ -105,6 +105,8 @@ class MoEDecode:
             w = dn.transpose(1, 2).reshape(1, 1, E * I, H).contiguous().to(torch.bfloat16)
         self.w_dn = load_or_convert(dev, w, dt, _DRAM, cd)
         del w, dn
+        self.dec = {}  # T -> MoEDecodeExperts (T-row decode modes)
+        self.eng = None  # set by the engine (current mode's T)
         self.mm_gu = MoEGemm(dev, H, 2 * I, NN=int(env("MOE_NN_GU", "16")), RT=1, CT=4)
         self.mm_dn = MoEGemm(dev, I, H, NN=int(env("MOE_NN_DN", "32")), RT=1, CT=4)
         self.zrows = ttnn.from_torch(torch.zeros(1, 1, 32, H), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
@@ -247,7 +249,41 @@ class MoEDecode:
         return out
 
     def _call_c(self, x, logits, sg):
-        """T-row decode with method C (eager: the schedule needs a host round trip; no trace)."""
+        """T-row decode, routed experts by kernels/moe_dec_*.cpp (tsugumi/moe_dec.py): device topk, the kernels list
+        the experts themselves, so the whole step stays in the trace. T = the engine's current mode (rows)."""
+        if env("MOE_DEC", "kernel") == "host":
+            return self._call_c_host(x, logits, sg)
+        from .moe_dec import MoEDecodeExperts
+        T = self.eng.T
+        me = self.dec.get(T)
+        if me is None:
+            me = self.dec[T] = MoEDecodeExperts(self.dev, self.H, self.I, self.E, self.k, T)
+        val, idx = ttnn.topk(logits, k=self.k, dim=-1, largest=True, sorted=True)
+        ttnn.deallocate(logits)
+        wts = ttnn.softmax(val, dim=-1, compute_kernel_config=self.ck)  # == softmax over all, renormalized on top k
+        ttnn.deallocate(val)
+        xi = ttnn.to_memory_config(x, _L1)  # the kernels read interleaved tensors
+        r = me(xi, idx, wts, self.w_gu, self.w_dn)
+        ttnn.deallocate(xi)
+        ttnn.deallocate(idx)
+        ttnn.deallocate(wts)
+        s = self.shared(x)
+        if s.shape[-1] != self.H:
+            s2 = ttnn.slice(s, (0, 0, 0, 0), (1, 1, 32, self.H), memory_config=_L1)
+            ttnn.deallocate(s)
+            s = s2
+        gt = ttnn.sigmoid(sg, memory_config=_L1)
+        ttnn.deallocate(sg)
+        out = ttnn.multiply(s, gt, memory_config=_L1)
+        ttnn.deallocate(s)
+        ttnn.deallocate(gt)
+        o2 = ttnn.add(out, r, memory_config=_L1)
+        ttnn.deallocate(out)
+        ttnn.deallocate(r)
+        return o2
+
+    def _call_c_host(self, x, logits, sg):
+        """T-row decode with method C's prefill path (eager: the schedule needs a host round trip; no trace)."""
         s = self.shared(x)
         if s.shape[-1] != self.H:
             s2 = ttnn.slice(s, (0, 0, 0, 0), (1, 1, 32, self.H), memory_config=_L1)

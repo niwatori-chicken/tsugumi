@@ -68,6 +68,10 @@
 | `mmbench.py` | デコード用行列積 (DRAM シャーディング) の実効帯域。ワーカー数・in0_block_w の掃引 |
 | `bench_small_matmul.py [--sweep] [--shapes KxN,...]` | 小さい行列積 (MoE の専門家の大きさ) の 1 本あたりの時間をトレースで測る。DecodeLinear / ttnn.matmul の比較と固定費の当てはめ。`--sweep` は in0 のコア数と in0_block_w の掃引 (doc/12) |
 | `moe_route_stats.py collect` / `analyze` | MoE (Qwen3.6-35B-A3B) が実テキストで選ぶ専門家を CPU で 1 層ずつ記録し、連続 T トークンの和集合、無関係な B リクエストの和集合、prefill の専門家ごとの行数の偏りを集計 (doc/12) |
+| `moe_check.py [MODEL_DIR] [--names ..] [--decode 64] [--trace]` | MoE エンジン (Qwen3.6-35B-A3B) の正しさ: 大きい T の prefill と T 行モードの argmax を CPU bf16 と比較し、prefill 1 チャンクの時間も測る。`--trace` は T 行モードをトレースで流す (doc/12) |
+| `test_moe_gemm.py [--layer 20] [--nn-gu ..] [--nn-dn ..] [--rtct RxC]` | MoE prefill の自作カーネル (方式 C、専門家ごとに並べた行のグループ化 GEMM) を torch と比較し、時間を測る |
+| `test_moe_dec.py [--layer 20] [--T 1,4,32] [--nn-gu 1] [--nn-dn 2]` | MoE デコードの自作カーネル (トレースの中で専門家を選ぶ) を torch と比較。実データの routing で、トレースを再実行しながら logits だけ替えて確かめ、時間も測る |
+| `bench_expert_matmul.py` / `bench_sparse_matmul.py` / `moe_probe_step.py` | MoE 移植の下調べ: tt-metal の DRAMStreamingExpertsMatmul・`ttnn.sparse_matmul` の計測、専門家抜きの 1 ステップの時間 (doc/12) |
 | `mtp_accept_cpu.py collect` / `mtp` | Qwen3.5 系 (MoE の Qwen3.6-35B-A3B と dense の Qwen3.8-27B) の MTP の下書きが何個受理されるかを、CPU で教師強制して推定。1 層ずつ読むので 31GB の RAM で動く (doc/12) |
 | `mmlarge.py [M ...]` | 大きい M の行列積 (`minimal_matmul` / `ttnn.linear`) を bfp4 重みで計測 |
 | `bench_parts.py` | デコード 1 ステップの部品ごとのデバイス時間 |
