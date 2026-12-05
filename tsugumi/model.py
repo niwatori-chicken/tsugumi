@@ -85,6 +85,19 @@ class MLPDecode:
         self.w2 = DecodeLinear(dev, w2, dn, cache_file=cp(name), shape=(Kp if pad else I, H), name="mlp_down")
 
     def __call__(self, x):
+        if self.w1.Np <= 4096:
+            # small I (MoE shared expert, 512): the width-sharded output sits on 2 cores and the SiLU-multiply on it
+            # takes ~19 us; interleaved L1 outputs and multiply take ~6 us
+            g = self.w1(x, out_mem=_L1)
+            u = self.w3(x, out_mem=_L1)
+            h = ttnn.multiply(g, u, input_tensor_a_activations=[ttnn.UnaryOpType.SILU], memory_config=_L1)
+            ttnn.deallocate(g)
+            ttnn.deallocate(u)
+            if h.shape[-1] != self.w2.K:
+                h2 = ttnn.slice(h, (0, 0, 0, 0), (1, 1, 32, self.w2.K), memory_config=_L1)
+                ttnn.deallocate(h)
+                h = h2
+            return self.w2(h, out_mem=_L1)
         g = self.w1(x, out_mem=None)  # width-sharded L1
         u = self.w3(x, out_mem=None)
         h = ttnn.multiply(g, u, input_tensor_a_activations=[ttnn.UnaryOpType.SILU],
@@ -687,13 +700,33 @@ class Qwen35Engine:
     def _logits_topk(self, outs):
         """Main-model rows -> (logits, (values, indices)) of the TOPK largest logits per row (all 32 rows; ~1.2 ms,
         +0.8 ms over the argmax path). Greedy takes index 0; sampling works on the top-k on the host."""
+        if len(outs) > 1 and len({o.shape[-1] for o in outs}) == 1:
+            # equal chunks: stacked along dim 1 ([1, n, 32, w]), one topk of n*32 rows (~0.6 ms, the topk over the
+            # whole vocab is ~1.15 ms: >65535 columns take the slow large-index path, and it runs on few cores);
+            # topk_to_host merges the n per-chunk top-k
+            st = ttnn.concat(outs, dim=1, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            v, i = ttnn.topk(st, TOPK, dim=-1, largest=True, sorted=True, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            ttnn.deallocate(st)
+            return self._concat_chunks(outs), (v, i)
         logits = self._concat_chunks(outs)
         v, i = ttnn.topk(logits, TOPK, dim=-1, largest=True, sorted=True, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         return logits, (v, i)
 
     def topk_to_host(self, tk, rows):
         v, i = tk
-        return (ttnn.to_torch(v).reshape(-1, TOPK)[:rows].float(), ttnn.to_torch(i).reshape(-1, TOPK)[:rows].long())
+        if v.shape[1] == 1:
+            return (ttnn.to_torch(v).reshape(-1, TOPK)[:rows].float(), ttnn.to_torch(i).reshape(-1, TOPK)[:rows].long())
+        # per-chunk top-k [1, n, 32, TOPK] -> global ids, then the TOPK largest of the n*TOPK candidates per row
+        # (value descending, ties by ascending id)
+        n = v.shape[1]
+        w = self.lm_chunks[0][1] - self.lm_chunks[0][0]
+        vh = ttnn.to_torch(v)[0, :, :rows].float().permute(1, 0, 2).reshape(rows, n * TOPK)
+        ih = ttnn.to_torch(i)[0, :, :rows].long().permute(1, 0, 2).reshape(rows, n * TOPK)
+        ih = ih + (torch.arange(n) * w).repeat_interleave(TOPK)
+        o = torch.argsort(ih, dim=-1)
+        vh, ih = vh.gather(1, o), ih.gather(1, o)
+        o = torch.argsort(-vh, dim=-1, stable=True)[:, :TOPK]
+        return vh.gather(1, o), ih.gather(1, o)
 
     @staticmethod
     def _greedy(v, i):

@@ -1,6 +1,7 @@
 """Unit test: fused post-conv GDN kernel vs torch (random data). python scripts/test_gdn_fused.py T [steps]"""
 import os as _os, sys as _sys
 _sys.path.insert(0, _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))  # repo root, for `import tsugumi`
+import os
 import sys
 import time
 
@@ -26,7 +27,7 @@ def main():
     dev = ttnn.open_device(device_id=0, trace_region_size=64 << 20, l1_small_size=24576)
     try:
         dbg = int(sys.argv[3]) if len(sys.argv) > 3 else 0
-        kern = GDNFusedKernel(dev, NV, NK, T, QKV, KD, dbg=dbg)
+        kern = GDNFusedKernel(dev, NV, NK, T, QKV, KD, dbg=dbg, snap_all=os.environ.get("SNAP_ALL", "1") == "1")
         w = 1 + 0.2 * torch.randn(D)
         C = GDNFusedKernel.make_consts(dev, w, T)
         S = torch.randn(NV, D, D) * 0.05

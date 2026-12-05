@@ -1,7 +1,7 @@
 // Fused GDN (post-conv) — compute. Per value head h, T tokens (rows of every tile = tokens):
 //   Kn = K * rsqrt(rowsum(K^2) + eps)                      (l2 norm; q needs none: the output norm removes it)
 //   KT = transpose(Kn)
-//   for t: S *= exp(g_t); D = ((V - Kn@S) * B) * E_t; S += KT@D; O += (Q@S) * E_t
+//   for t: D = ((V - g_t * Kn@S) * B) * E_t; S = g_t * S + KT@D; O += (Q@S) * E_t   (g_t = exp(g) of the token)
 //   OUT = O * rsqrt(rowmean(O^2) + eps) * w * silu(Z)       (gated RMSNorm, bf16 out)
 // CT: 0 T, 1 HPC, 2 SEG (rows per lane: each lane of SEG rows starts from its own state, read from c_SIN)
 
@@ -35,6 +35,26 @@ FORCE_INLINE void pack_one(uint32_t cb) {
     pack_reconfig_data_format(cb);
     pack_tile(0, cb);
     cb_push_back(cb, 1);
+    tile_regs_release();
+}
+
+// pack dst tiles 0..3 to cb (and to cb2 too when cb2 != 0xFF: same format)
+FORCE_INLINE void pack_four(uint32_t cb, uint32_t cb2 = 0xFF) {
+    tile_regs_commit();
+    tile_regs_wait();
+    cb_reserve_back(cb, 4);
+    pack_reconfig_data_format(cb);
+    for (uint32_t j = 0; j < 4; ++j) {
+        pack_tile(j, cb);
+    }
+    cb_push_back(cb, 4);
+    if (cb2 != 0xFF) {
+        cb_reserve_back(cb2, 4);
+        for (uint32_t j = 0; j < 4; ++j) {
+            pack_tile(j, cb2);
+        }
+        cb_push_back(cb2, 4);
+    }
     tile_regs_release();
 }
 
@@ -117,67 +137,63 @@ void kernel_main() {
         cb_wait_front(c_V, 4);
 
         for (uint32_t t = 0; t < T; ++t) {
-            // 1. decay (a lane's first token reads the lane's initial state from c_SIN; s_cur is c_S0 then, empty)
+            // the state before token t (a lane's first token reads the lane's initial state from c_SIN)
             const bool first = (t % SEG) == 0;
             const uint32_t s_src = first ? c_SIN : s_cur;
-            if (first) {
-                cb_wait_front(c_SIN, 16);
-            }
-            for (uint32_t idx = 0; idx < 16; ++idx) {
-                tile_regs_acquire();
-                reconfig_data_format_srca(s_src);
-                copy_init(s_src);
-                copy_tile(s_src, idx, 0);
-                reconfig_data_format_srca(c_G);
-                copy_init(c_G);
-                copy_tile(c_G, t, 1);
-                mul_binary_tile_init();
-                mul_binary_tile(0, 1, 0);
-                pack_one(s_nxt);
-            }
-            cb_pop_front(s_src, 16);
-            {
-                uint32_t tmp = s_cur;
-                s_cur = s_nxt;
-                s_nxt = tmp;
-            }
-            cb_wait_front(s_cur, 16);
+            cb_wait_front(s_src, 16);
 
-            // 2. D
+            // 1. D = ((V - g_t * (Kn @ S)) * B) * E_t   (g_t is one scalar per token and head: Kn @ (g S) = g (Kn @ S),
+            //    so the decay is folded in here and into step 2 instead of a pass over the 16 state tiles)
+            // (the 4 column tiles at once in dst 0..3: one init per operation instead of one per tile)
+            tile_regs_acquire();
+            reconfig_data_format(s_src, c_Kn);
+            matmul_init(c_Kn, s_src);
             for (uint32_t j = 0; j < 4; ++j) {
-                tile_regs_acquire();
-                reconfig_data_format(s_cur, c_Kn);
-                matmul_init(c_Kn, s_cur);
                 for (uint32_t i = 0; i < 4; ++i) {
-                    matmul_tiles(c_Kn, s_cur, i, i * 4 + j, 0);
+                    matmul_tiles(c_Kn, s_src, i, i * 4 + j, j);
                 }
-                reconfig_data_format_srca(c_V);
-                sub_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCB>(c_V);
-                sub_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCB>(c_V, j, 0);
-                reconfig_data_format_srcb(c_B);
-                mul_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(c_B);
-                mul_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(c_B, 0, 0);
-                reconfig_data_format_srcb(c_C);
-                mul_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(c_C);
-                mul_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(c_C, C_E + t, 0);
-                pack_one(c_D);
             }
+            reconfig_data_format_srcb(c_G);
+            mul_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(c_G);
+            for (uint32_t j = 0; j < 4; ++j) {
+                mul_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(c_G, t, j);
+            }
+            reconfig_data_format_srca(c_V);
+            sub_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCB>(c_V);
+            for (uint32_t j = 0; j < 4; ++j) {
+                sub_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCB>(c_V, j, j);
+            }
+            reconfig_data_format_srcb(c_B);
+            mul_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(c_B);
+            for (uint32_t j = 0; j < 4; ++j) {
+                mul_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(c_B, 0, j);
+            }
+            reconfig_data_format_srcb(c_C);
+            mul_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(c_C);
+            for (uint32_t j = 0; j < 4; ++j) {
+                mul_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(c_C, C_E + t, j);
+            }
+            pack_four(c_D);
             cb_wait_front(c_D, 4);
 
-            // 3. S += KT @ D
-            for (uint32_t i = 0; i < 4; ++i) {
+            // 2. S' = g_t * S + KT @ D, one dst tile each (the matmul accumulates onto the decayed tile); packed to the
+            //    next state and, for a snapshot, straight to c_Sout as well (no copy pass)
+            const bool snap = SNAP_ALL || t % SEG == SEG - 1;
+            for (uint32_t i = 0; i < 4; ++i) {  // row i of state tiles in dst 0..3
+                tile_regs_acquire();
+                reconfig_data_format(s_src, c_G);
+                mul_init(s_src, c_G);
                 for (uint32_t j = 0; j < 4; ++j) {
-                    tile_regs_acquire();
-                    reconfig_data_format_srca(s_cur);
-                copy_init(s_cur);
-                    copy_tile(s_cur, i * 4 + j, 0);
-                    reconfig_data_format(c_D, c_KT);
-                matmul_init(c_KT, c_D);
-                    matmul_tiles(c_KT, c_D, i, j, 0);
-                    pack_one(s_nxt);
+                    mul_tiles(s_src, c_G, i * 4 + j, t, j);
                 }
+                reconfig_data_format(c_D, c_KT);
+                matmul_init(c_KT, c_D);
+                for (uint32_t j = 0; j < 4; ++j) {
+                    matmul_tiles(c_KT, c_D, i, j, j);
+                }
+                pack_four(s_nxt, snap ? c_Sout : 0xFF);
             }
-            cb_pop_front(s_cur, 16);
+            cb_pop_front(s_src, 16);
             cb_pop_front(c_D, 4);
             {
                 uint32_t tmp = s_cur;
@@ -186,37 +202,31 @@ void kernel_main() {
             }
             cb_wait_front(s_cur, 16);
 
-            // snapshot after token t (all tokens for speculative verify; only the last one for prefill)
-            if (SNAP_ALL || t % SEG == SEG - 1)
-            for (uint32_t idx = 0; idx < 16; ++idx) {
-                tile_regs_acquire();
-                reconfig_data_format_srca(s_cur);
-                copy_init(s_cur);
-                copy_tile(s_cur, idx, 0);
-                pack_one(c_Sout);
-            }
-
             // 4. O += (Q @ S) * E_t
             if (t > 0) {
                 cb_wait_front(o_cur, 4);
             }
+            tile_regs_acquire();
+            reconfig_data_format(s_cur, c_Qn);
+            matmul_init(c_Qn, s_cur);
             for (uint32_t j = 0; j < 4; ++j) {
-                tile_regs_acquire();
-                reconfig_data_format(s_cur, c_Qn);
-                matmul_init(c_Qn, s_cur);
                 for (uint32_t i = 0; i < 4; ++i) {
-                    matmul_tiles(c_Qn, s_cur, i, i * 4 + j, 0);
+                    matmul_tiles(c_Qn, s_cur, i, i * 4 + j, j);
                 }
-                reconfig_data_format_srcb(c_C);
-                mul_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(c_C);
-                mul_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(c_C, C_E + t, 0);
-                if (t > 0) {
-                    reconfig_data_format_srcb(o_cur);
-                add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(o_cur);
-                    add_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(o_cur, j, 0);
-                }
-                pack_one(o_nxt);
             }
+            reconfig_data_format_srcb(c_C);
+            mul_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(c_C);
+            for (uint32_t j = 0; j < 4; ++j) {
+                mul_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(c_C, C_E + t, j);
+            }
+            if (t > 0) {
+                reconfig_data_format_srcb(o_cur);
+                add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(o_cur);
+                for (uint32_t j = 0; j < 4; ++j) {
+                    add_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(o_cur, j, j);
+                }
+            }
+            pack_four(o_nxt);
             if (t > 0) {
                 cb_pop_front(o_cur, 4);
             }
@@ -225,7 +235,7 @@ void kernel_main() {
                 o_cur = o_nxt;
                 o_nxt = tmp;
             }
-            if (t % SEG == SEG - 1) {  // end of the lane (s_cur is c_S0 after every token)
+            if (t % SEG == SEG - 1) {  // end of the lane: the last state is only in the snapshot
                 cb_pop_front(s_cur, 16);
             }
         }
