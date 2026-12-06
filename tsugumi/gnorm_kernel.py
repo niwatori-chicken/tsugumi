@@ -23,8 +23,9 @@ def gnorm_consts(dev, norm_w, eps=1e-6):
 
 
 class GatedNormKernel:
-    def __init__(self, dev, NV, zoff_cols):
+    def __init__(self, dev, NV, zoff_cols, gate="silu"):
         self.dev, self.NV, self.zoff = dev, NV, zoff_cols // 32
+        self.defines = [("GATE_SIGMOID", "1" if gate == "sigmoid" else "0")]
         g = dev.compute_with_storage_grid_size()
         self.gx, self.ncore = g.x, g.x * g.y
         self.ck = ttnn.ComputeConfigDescriptor()
@@ -68,7 +69,7 @@ class GatedNormKernel:
         w_ct = [self.NV] + ttnn.TensorAccessorArgs(out).get_compile_time_args()
         K = lambda src, cta, rt, cfg: ttnn.KernelDescriptor(
             kernel_source=os.path.join(KDIR, src), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-            core_ranges=cores, compile_time_args=cta, runtime_args=rt, config=cfg)
+            core_ranges=cores, compile_time_args=cta, runtime_args=rt, config=cfg, defines=self.defines)
         prog = ttnn.ProgramDescriptor(kernels=[
             K("gnorm_reader.cpp", r_ct, [(c, addrs + [a, b]) for c, (a, b) in zip(coords, ranges)],
               ttnn.ReaderConfigDescriptor()),

@@ -3,7 +3,7 @@
 //   KT = transpose(Kn)
 //   for t: D = ((V - g_t * (Kn@S)) * B) * E_t; S = g_t * S + KT@D (one pass over S; snapshot packed from it);
 //          O += (Q@S) * E_t                                (g_t = exp(g) of token t: one scalar per head)
-//   OUT = O * rsqrt(rowmean(O^2) + eps) * w * silu(Z)       (gated RMSNorm, bf16 out)
+//   OUT = O * rsqrt(rowmean(O^2) + eps) * w * silu(Z)       (gated RMSNorm, bf16 out; sigmoid(Z) with GATE_SIGMOID)
 // CT: 0 T, 1 HPC, 2 SEG (rows per lane: each lane of SEG rows starts from its own state, read from c_SIN),
 //     3 TG (rows of this core: lanes r0/SEG ..); RT: 0 r0
 
@@ -24,6 +24,9 @@
 #endif
 #ifndef SNAP_ALL
 #define SNAP_ALL 1
+#endif
+#ifndef GATE_SIGMOID
+#define GATE_SIGMOID 0  // output gate sigmoid(Z) instead of silu(Z) (Qwen4: output_gate_type sigmoid)
 #endif
 
 constexpr uint32_t c_S0 = 0, c_S1 = 1, c_Q = 2, c_K = 3, c_KT = 4, c_V = 5, c_B = 6, c_G = 7, c_C = 8, c_D = 9,
@@ -268,8 +271,13 @@ void kernel_main() {
             reconfig_data_format_srca(c_Z);
                 copy_init(c_Z);
             copy_tile(c_Z, j, 1);
+#if GATE_SIGMOID
+            sigmoid_tile_init();
+            sigmoid_tile(1);
+#else
             silu_tile_init();
             silu_tile(1);
+#endif
             mul_binary_tile_init();
             mul_binary_tile(0, 1, 0);
 #endif

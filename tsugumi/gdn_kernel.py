@@ -102,8 +102,10 @@ class GDNFusedKernel:
     Returns OUT [1,1,32,NV*128] bf16 ready for the out projection.
     """
 
-    def __init__(self, dev, NV, NK, T, qkv_dim, kd, heads_per_core=1, dbg=0, snap_all=True, seg=None, groups=1):
-        """seg: rows per lane (batched decode: T/seg independent sequences, lane u in rows u*seg.., starting from
+    def __init__(self, dev, NV, NK, T, qkv_dim, kd, heads_per_core=1, dbg=0, snap_all=True, seg=None, groups=1,
+                 gate="silu"):
+        """gate: the output gate's activation, silu (Qwen3.5/3.6) or sigmoid (Qwen4).
+        seg: rows per lane (batched decode: T/seg independent sequences, lane u in rows u*seg.., starting from
         state slot IDX[u] and writing slots u*seg..u*seg+seg-1). None: one sequence of T rows.
         groups: the lanes are split into this many groups, each on its own NV cores (NV * groups cores; the
         recurrence walks only the group's rows), every core writing only its rows of the output."""
@@ -114,6 +116,8 @@ class GDNFusedKernel:
         self.TG = T // groups
         self.dbg = dbg
         self.snap_all = snap_all
+        assert gate in ("silu", "sigmoid"), gate
+        self.gate = gate
         self.dev, self.NV, self.NK, self.T, self.hpc = dev, NV, NK, T, heads_per_core
         self.rep = NV // NK
         self.koff = kd // 32
@@ -203,7 +207,8 @@ class GDNFusedKernel:
             ttnn.KernelDescriptor(kernel_source=os.path.join(KDIR, "gdn_fused_compute.cpp"),
                                   source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=self.cores,
                                   compile_time_args=[self.T, self.hpc, self.seg, self.TG], runtime_args=c_rt,
-                                  config=self.ccfg, defines=[("DBG", str(self.dbg)), ("SNAP_ALL", "1" if self.snap_all else "0")]),
+                                  config=self.ccfg, defines=[("DBG", str(self.dbg)), ("SNAP_ALL", "1" if self.snap_all else "0"),
+                                           ("GATE_SIGMOID", "1" if self.gate == "sigmoid" else "0")]),
         ]
         ttnn.generic_op(ins + [OUT], ttnn.ProgramDescriptor(kernels=kd, cbs=self.cbs))
         return OUT

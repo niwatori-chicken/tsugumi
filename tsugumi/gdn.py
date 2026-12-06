@@ -44,6 +44,9 @@ class GDNDecode:
         self.vd = self.Nv * self.Dv
         self.qkv_dim = 2 * self.kd + self.vd
         self.scale = self.Dk**-0.5
+        # output gate of the gated RMSNorm: silu (Qwen3.5/3.6), sigmoid for Qwen4 (output_gate_type). Only the fused
+        # T-row kernel implements sigmoid; the other paths assert silu.
+        self.gate = cfg.get("output_gate_type") or "silu"
         H = cfg.get("hidden_size", 5120)
         cp = (lambda s: f"{cache_prefix}.{s}") if cache_prefix else (lambda s: None)
         nin = self.qkv_dim + self.vd + 2 * self.Nv
@@ -69,7 +72,7 @@ class GDNDecode:
         self.dt_bias = row(w.dt_bias.float())
         self.neg_exp_A = row(-w.A_log.float().exp())
         # fused-kernel path
-        self.fused = GDNFusedKernel(dev, self.Nv, self.Nk, 1, self.qkv_dim, self.kd)
+        self.fused = GDNFusedKernel(dev, self.Nv, self.Nk, 1, self.qkv_dim, self.kd, gate=self.gate)
         self._norm_w_host = w.norm.float().clone()
         self.fused_consts = GDNFusedKernel.make_consts(dev, self._norm_w_host, 1)
         nv = self.Nv
@@ -186,7 +189,8 @@ class GDNDecode:
             # verify T (a T=4 step after a T=8 step reads slot a_prev - 1 <= 7)
             self.snap = z((1, (slots or T) * self.Nv, self.Dk, self.Dv), ttnn.float32)
             self.kern_T, self.consts_by_T = {}, {}
-        self.kern_T[T] = GDNFusedKernel(self.dev, self.Nv, self.Nk, T, self.qkv_dim, self.kd, snap_all=snap_all)
+        self.kern_T[T] = GDNFusedKernel(self.dev, self.Nv, self.Nk, T, self.qkv_dim, self.kd, snap_all=snap_all,
+                                         gate=self.gate)
         self.consts_by_T[T] = GDNFusedKernel.make_consts(self.dev, self._norm_w_host, T)
 
     def init_batch(self, key, T, seg, max_lanes):
@@ -203,7 +207,8 @@ class GDNDecode:
         from .env import env
         g = int(env("GDN_GROUPS", "2"))
         g = g if T // seg >= g and (T // seg) % g == 0 else 1
-        self.kern_T[key] = GDNFusedKernel(self.dev, self.Nv, self.Nk, T, self.qkv_dim, self.kd, seg=seg, groups=g)
+        self.kern_T[key] = GDNFusedKernel(self.dev, self.Nv, self.Nk, T, self.qkv_dim, self.kd, seg=seg, groups=g,
+                                           gate=self.gate)
         self.consts_by_T[key] = GDNFusedKernel.make_consts(self.dev, self._norm_w_host, T)
 
     def reset_spec(self):
@@ -295,6 +300,7 @@ class GDNDecode:
 
     def forward_decode(self, x):
         """x: [1,1,32,H] (row 0 valid). Returns [1,1,32,Np_out] in L1."""
+        assert self.gate == "silu"
         qkv, z, a, b = self.st_proj(x)
         conv = self.st_conv(qkv)
         q, k, v, beta, g = self.st_prep(conv, a, b)

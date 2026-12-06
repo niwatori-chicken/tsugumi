@@ -71,7 +71,7 @@ class LargePrefill:
         if env("PREFILL_GNORM", "1") == "1":
             from .gnorm_kernel import GatedNormKernel, gnorm_consts
 
-            self.gnorm = GatedNormKernel(self.dev, self.Nv, self.qkv_dim)
+            self.gnorm = GatedNormKernel(self.dev, self.Nv, self.qkv_dim, gate=getattr(gdn, "gate", "silu"))
         for i, L in enumerate(eng.layers):
             if L["type"] == "linear_attention":
                 m = L["mix"]
@@ -259,7 +259,8 @@ class LargePrefill:
         rw = ttnn.matmul(r, self.gnorm_w[i], memory_config=DRAM, compute_kernel_config=self.fp32_ck,
                          dtype=ttnn.bfloat16)  # rsqrt * w per column
         ttnn.deallocate(r)
-        t = ttnn.multiply(z, rw, input_tensor_a_activations=[ttnn.UnaryOpType.SILU], memory_config=DRAM)
+        act = ttnn.UnaryOpType.SIGMOID if getattr(m, "gate", "silu") == "sigmoid" else ttnn.UnaryOpType.SILU
+        t = ttnn.multiply(z, rw, input_tensor_a_activations=[act], memory_config=DRAM)
         ttnn.deallocate(z)
         ttnn.deallocate(rw)
         gated = ttnn.multiply(o, t, memory_config=DRAM)

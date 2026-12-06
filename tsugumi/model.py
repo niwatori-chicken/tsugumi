@@ -195,6 +195,10 @@ class MTPHead:
         self.trace = None
         self.out = None
         self.traces = {}
+        self._draft_lm(eng, cache_dir, draft_lm_bfp8)
+
+    def _draft_lm(self, eng, cache_dir, draft_lm_bfp8=False):
+        dev, sd, H = eng.dev, eng.sd, eng.H
         # draft lm_head: bfp4 copy of the shared lm_head (half the bytes of the bfp8 verify head), by default only the
         # rows of the reduced draft vocabulary (tsugumi/draft_vocab.pt, 63,168 frequent tokens: 1/4 of the bytes; the
         # draft index is mapped back on the host). The main model verifies over the full vocabulary either way.
@@ -351,27 +355,10 @@ class Qwen35Engine:
             compute_with_storage_grid_size=[gx, gy], subblock_w=bw, block_h=1, block_w=bw, inplace=False)
 
         t0 = time.time()
-        self.layers = []
-        for i, lt in enumerate(self.layer_types):
-            p = f"{LM_PREFIX}layers.{i}."
-            c = os.path.join(cache_dir, f"L{i}")
-            L = dict(type=lt, in_norm=norm_w(p + "input_layernorm.weight"),
-                     post_norm=norm_w(p + "post_attention_layernorm.weight"))
-            if lt == "linear_attention":
-                L["mix"] = GDNDecode(dev, GDNWeights(sd, p + "linear_attn."), tc, wdtype=prec["gdn_in"],
-                                     out_dtype=prec["gdn_out"], cache_prefix=c + ".gdn")
-            else:
-                L["mix"] = AttnDecode(dev, sd, p + "self_attn.", tc, max_seq, wdtype=prec["attn_qkvg"],
-                                      cache_prefix=c + ".attn")
-                if prec["attn_o"] != prec["attn_qkvg"]:
-                    raise NotImplementedError("separate attn_o dtype")
-            L["mlp"] = make_mlp(dev, sd, p + "mlp.", self.H, tc, prec, c + ".mlp")
-            self.layers.append(L)
-            log(f"loaded layer {i + 1}/{len(self.layer_types)} ({lt}), {time.time() - t0:.0f}s")
+        self._load_layers(log)
         for L in self.layers:
             if hasattr(L["mlp"], "eng"):  # MoE: decode kernels sized by the current mode's rows
                 L["mlp"].eng = self
-        self.final_norm = norm_w(LM_PREFIX + "norm.weight")
         # lm_head split in chunks (DRAM-sharded matmul needs a bounded per-core N)
         self.lm_chunks = []
         n_chunks = 8
@@ -433,6 +420,30 @@ class Qwen35Engine:
         self._chunked_prefill = env('CHUNKED_PREFILL', '1') == '1' and \
             env('GQA_ATTN', '1') != '1'
         self._kv_rowwise = False
+
+    def _load_layers(self, log):
+        """Decoder layers (self.layers: dicts with type, mix, mlp and the norms) and the final norm."""
+        dev, sd, tc, prec, cache_dir, max_seq = self.dev, self.sd, self.cfg, self.prec, self.cache_dir, self.max_seq
+        norm_w = self._norm_w_fn
+        t0 = time.time()
+        self.layers = []
+        for i, lt in enumerate(self.layer_types):
+            p = f"{LM_PREFIX}layers.{i}."
+            c = os.path.join(cache_dir, f"L{i}")
+            L = dict(type=lt, in_norm=norm_w(p + "input_layernorm.weight"),
+                     post_norm=norm_w(p + "post_attention_layernorm.weight"))
+            if lt == "linear_attention":
+                L["mix"] = GDNDecode(dev, GDNWeights(sd, p + "linear_attn."), tc, wdtype=prec["gdn_in"],
+                                     out_dtype=prec["gdn_out"], cache_prefix=c + ".gdn")
+            else:
+                L["mix"] = AttnDecode(dev, sd, p + "self_attn.", tc, max_seq, wdtype=prec["attn_qkvg"],
+                                      cache_prefix=c + ".attn")
+                if prec["attn_o"] != prec["attn_qkvg"]:
+                    raise NotImplementedError("separate attn_o dtype")
+            L["mlp"] = make_mlp(dev, sd, p + "mlp.", self.H, tc, prec, c + ".mlp")
+            self.layers.append(L)
+            log(f"loaded layer {i + 1}/{len(self.layer_types)} ({lt}), {time.time() - t0:.0f}s")
+        self.final_norm = norm_w(LM_PREFIX + "norm.weight")
 
     # ---- host-side step inputs ----
     def embed_rows(self, toks):

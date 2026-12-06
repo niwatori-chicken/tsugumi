@@ -1,5 +1,6 @@
 // Gated RMSNorm on the head-major GDN output (large-T prefill) — compute. Per unit (32 rows of one head):
-//   OUT_j = O_j * rsqrt(rowmean(O^2) + eps) * w_j * silu(Z_j)    (j = 0..3: the head's 128 columns)
+//   OUT_j = O_j * rsqrt(rowmean(O^2) + eps) * w_j * silu(Z_j)    (j = 0..3: the head's 128 columns;
+//   sigmoid(Z_j) with GATE_SIGMOID, Qwen4)
 // Same arithmetic as the decode kernel (gdn_fused_compute.cpp). RT: 0 u0, 1 u1
 #include <stdint.h>
 #include "api/compute/compute_kernel_api.h"
@@ -11,6 +12,10 @@
 #include "api/compute/eltwise_unary/rsqrt.h"
 #include "api/compute/pack.h"
 #include "api/compute/reconfig_data_format.h"
+
+#ifndef GATE_SIGMOID
+#define GATE_SIGMOID 0  // Qwen4: sigmoid(z) output gate (define from tsugumi/gnorm_kernel.py)
+#endif
 
 constexpr uint32_t c_O = 0, c_Z = 1, c_C = 2, c_T1 = 3, c_R = 4, c_Out = 5;
 constexpr uint32_t C_ONES128 = 0, C_EPS = 1, C_W = 2;
@@ -67,8 +72,13 @@ void kernel_main() {
             reconfig_data_format_srca(c_Z);
             copy_init(c_Z);
             copy_tile(c_Z, j, 1);
+#if GATE_SIGMOID
+            sigmoid_tile_init();
+            sigmoid_tile(1);
+#else
             silu_tile_init();
             silu_tile(1);
+#endif
             mul_binary_tile_init();
             mul_binary_tile(0, 1, 0);
             pack_one(c_Out);
