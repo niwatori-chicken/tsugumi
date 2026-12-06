@@ -14,8 +14,10 @@ KDIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "kernels")
 
 
 class MoEGemm:
-    def __init__(self, dev, K, N, NN=8, U=16, nr_max=8, CT=2, RT=2, wbuf=None, xbuf=2):
+    def __init__(self, dev, K, N, NN=8, U=16, nr_max=8, CT=2, RT=2, wbuf=None, xbuf=2, layout=0):
+        """layout: 0 W interleaved [E*K, N]; 1 / 2 the bank-local gate/up / down tensors of tsugumi/moe_bl.py"""
         self.dev, self.Kt, self.Nt, self.NN, self.U, self.nr_max = dev, K // 32, N // 32, NN, U, nr_max
+        self.layout = layout
         self.CT, self.RT = CT, RT
         assert NN % CT == 0
         assert self.Nt % NN == 0
@@ -81,7 +83,7 @@ class MoEGemm:
         wr = [(c, [ay, cl[j]] + rows[j] + [ay2]) for j, c in enumerate(self.coords)]
         cp = [(c, [cl[j]] + rows[j]) for j, c in enumerate(self.coords)]
         r_ct = [self.Kt, self.Nt, self.NN, self.U, self.wtb, self.RT, int(W.layout == ttnn.ROW_MAJOR_LAYOUT),
-                int(os.environ.get("MOEGEMM_DBG_R", "0"))]
+                int(os.environ.get("MOEGEMM_DBG_R", "0")), self.layout, self.dev.dram_grid_size().x]
         r_ct += ttnn.TensorAccessorArgs(X).get_compile_time_args() + ttnn.TensorAccessorArgs(W).get_compile_time_args()
         w_ct = [self.Nt, self.NN, self.CT, self.RT, int(os.environ.get("MOEGEMM_DBG_W", "0")), int(Y2 is not None),
                 self.U] + ttnn.TensorAccessorArgs(Y).get_compile_time_args() + \

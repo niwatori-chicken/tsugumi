@@ -152,6 +152,8 @@ class MoEDecodeExperts:
             out = self.combine(P, shared, lg, out_mem)
             ttnn.deallocate(P)
             return out
+        if self.G == 1:
+            return P  # (a full-size slice returns the input itself: deallocating P would free it)
         out = ttnn.slice(P, (0, 0, 0, 0), (1, 1, 32, self.H), memory_config=out_mem)
         for g in range(1, self.G):
             p = ttnn.slice(P, (0, 0, g * 32, 0), (1, 1, (g + 1) * 32, self.H), memory_config=out_mem)

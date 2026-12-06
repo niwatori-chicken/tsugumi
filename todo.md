@@ -197,3 +197,6 @@
 - [ ] **8. Inkling 2 Mini を P100A (DRAM 7 バンク) で動かす** (2026-12-05、後回しとユーザー判断)
   - `tsugumi/inkling/moe_kernel.py:98` の expert 重みの並べ替えが DRAM 8 バンク (P150A) 決め打ちで、P100A では読み込み時に TT_FATAL (shard core (7, 0) has no DRAM bank)。`dev.dram_grid_size()` から取る形に直す。
   - 直したら `scripts/inkling_check.py --traced --gen 32` で、moe-probe 由来の `in0_tune` を切った状態 (Inkling 側は `in0_tune=False`) の確認も。
+
+- [ ] **9. MoE モデルでバッチ (test_batch.py) が落ちる** (2026-12-06 確認、既存の問題)
+  - Qwen3.6-35B-A3B で `scripts/test_batch.py 4 64` が capture_spec 中の GQA カーネルで「静的 CB が L1 のバッファと衝突」(core (0,0)、L1 バッファ 1198080 < CB 終端 1234944)。`TSUGUMI_MOE_BL=0` (従来の配置) でも同じなので experts-dram 由来ではない。

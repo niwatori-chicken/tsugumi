@@ -105,10 +105,19 @@ class MoEDecode:
             w = dn.transpose(1, 2).reshape(1, 1, E * I, H).contiguous().to(torch.bfloat16)
         self.w_dn = load_or_convert(dev, w, dt, _DRAM, cd)
         del w, dn
-        self.dec = {}  # T -> MoEDecodeExperts (T-row decode modes)
+        # bank-local layout (tsugumi/moe_bl.py): built on the device from the cached interleaved stacks, which are
+        # then freed (decode streams one bank per core; prefill's MoEGemm addresses the same layout)
+        self.bl = env("MOE_BL", "1") == "1"
+        if self.bl:
+            from .moe_bl import to_bank_layout
+            gu_bl, dn_bl = to_bank_layout(dev, self.w_gu, self.w_dn, H, I, E)
+            ttnn.deallocate(self.w_gu)
+            ttnn.deallocate(self.w_dn)
+            self.w_gu, self.w_dn = gu_bl, dn_bl
+        self.dec = {}  # T -> MoEDecodeExperts / MoEDecodeBL (T-row decode modes)
         self.eng = None  # set by the engine (current mode's T)
-        self.mm_gu = MoEGemm(dev, H, 2 * I, NN=int(env("MOE_NN_GU", "16")), RT=1, CT=4)
-        self.mm_dn = MoEGemm(dev, I, H, NN=int(env("MOE_NN_DN", "32")), RT=1, CT=4)
+        self.mm_gu = MoEGemm(dev, H, 2 * I, NN=int(env("MOE_NN_GU", "16")), RT=1, CT=4, layout=1 if self.bl else 0)
+        self.mm_dn = MoEGemm(dev, I, H, NN=int(env("MOE_NN_DN", "32")), RT=1, CT=4, layout=2 if self.bl else 0)
         self.zrows = ttnn.from_torch(torch.zeros(1, 1, 32, H), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
                                      device=dev)
 
@@ -255,10 +264,12 @@ class MoEDecode:
         interleaved; the kernels take the top k and the routing weights of its logit columns, and list the experts
         themselves), so the whole step stays in the trace. T = the engine's current mode (rows)."""
         from .moe_dec import MoEDecodeExperts
+        from .moe_bl import MoEDecodeBL
         T = self.eng.T
         me = self.dec.get(T)
         if me is None:
-            me = self.dec[T] = MoEDecodeExperts(self.dev, self.H, self.I, self.E, self.k, T)
+            me = self.dec[T] = (MoEDecodeBL if self.bl else MoEDecodeExperts)(self.dev, self.H, self.I, self.E,
+                                                                            self.k, T)
         xi = ttnn.to_memory_config(x, _L1)  # the kernels read interleaved tensors
         s = self.shared(x)  # [1,1,32,>=H] L1 interleaved
         out = me(xi, r, self.w_gu, self.w_dn, shared=s)  # routed + shared * sigmoid(gate)

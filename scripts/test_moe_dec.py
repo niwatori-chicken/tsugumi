@@ -3,7 +3,8 @@ bfp4 expert stacks of one layer of Qwen3.6-35B-A3B (method C cache) and real rou
 router output (logits, plus junk columns like the shared gate) -> gate/up kernel (top k + softmax on every core) ->
 down kernel, captured in a trace; between replays only the logits change (other tokens), and every replay is
 checked against torch (top k and softmax of the same bf16 logits).
-  python scripts/test_moe_dec.py [--layer 20] [--T 1,4,32] [--iters 100] [--nn-gu 1] [--nn-dn 2]"""
+  python scripts/test_moe_dec.py [--layer 20] [--T 1,4,32] [--iters 100] [--nn-gu 1] [--nn-dn 2] [--bl]
+--bl: the bank-local layout (to_bank_layout, converted on the device) and kernels (tsugumi/moe_bl.py)"""
 import os as _os, sys as _sys
 _sys.path.insert(0, _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))  # repo root, for `import tsugumi`
 import sys
@@ -12,6 +13,7 @@ import time
 import torch
 import ttnn
 from tsugumi.moe_dec import MoEDecodeExperts
+from tsugumi.moe_bl import MoEDecodeBL, to_bank_layout
 
 arg = lambda n, d: sys.argv[sys.argv.index(n) + 1] if n in sys.argv else d
 layer = int(arg("--layer", "20"))
@@ -27,8 +29,15 @@ dev = ttnn.open_device(device_id=0, trace_region_size=64 << 20, l1_small_size=24
 try:
     w_gu = ttnn.load_tensor(f"{C}/L{layer}.mlp.exC.gu.BFLOAT4_B.tensorbin", device=dev)
     w_dn = ttnn.load_tensor(f"{C}/L{layer}.mlp.exC.dn.BFLOAT4_B.tensorbin", device=dev)
+    BL = "--bl" in sys.argv  # bank-local layout and kernels (tsugumi/moe_bl.py)
+    if BL:
+        b_gu, b_dn = to_bank_layout(dev, w_gu, w_dn, H, I, E)
     Wgu = ttnn.to_torch(w_gu).reshape(E, H, 2 * I)
     Wdn = ttnn.to_torch(w_dn).reshape(E, I, H)
+    if BL:
+        ttnn.deallocate(w_gu)
+        ttnn.deallocate(w_dn)
+        w_gu, w_dn = b_gu, b_dn
     print("weights loaded", flush=True)
 
     def logits_for(t0, T):
@@ -58,7 +67,7 @@ try:
         return out
 
     for T in Ts:
-        me = MoEDecodeExperts(dev, H, I, E, k, T, nn_gu=nn_gu, nn_dn=nn_dn)
+        me = MoEDecodeBL(dev, H, I, E, k, T) if BL else MoEDecodeExperts(dev, H, I, E, k, T, nn_gu=nn_gu, nn_dn=nn_dn)
         g = torch.Generator().manual_seed(1)
         xh = (torch.randn(32, H, generator=g) * 0.5).bfloat16()
         x = ttnn.from_torch(xh.reshape(1, 1, 32, H), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev,

@@ -71,7 +71,9 @@
 | `moe_route_stats.py collect` / `analyze` | MoE (Qwen3.6-35B-A3B) が実テキストで選ぶ専門家を CPU で 1 層ずつ記録し、連続 T トークンの和集合、無関係な B リクエストの和集合、prefill の専門家ごとの行数の偏りを集計 (doc/12) |
 | `moe_check.py [MODEL_DIR] [--names ..] [--decode 64] [--trace]` | MoE エンジン (Qwen3.6-35B-A3B) の正しさ: 大きい T の prefill と T 行モードの argmax を CPU bf16 と比較し、prefill 1 チャンクの時間も測る。`--trace` は T 行モードをトレースで流す (doc/12) |
 | `test_moe_gemm.py [--layer 20] [--nn-gu ..] [--nn-dn ..] [--rtct RxC]` | MoE prefill の自作カーネル (方式 C、専門家ごとに並べた行のグループ化 GEMM) を torch と比較し、時間を測る |
-| `test_moe_dec.py [--layer 20] [--T 1,4,32] [--nn-gu 1] [--nn-dn 2]` | MoE デコードの自作カーネル (トレースの中で専門家を選ぶ) を torch と比較。実データの routing で、トレースを再実行しながら logits だけ替えて確かめ、時間も測る。T ≤ 8 はカーネル内の top-k、それより大きい T は ttnn.topk の経路 (`MOEDEC_ROUTE_MAX` で境界を変えられる) |
+| `test_moe_dec.py [--layer 20] [--T 1,4,32] [--nn-gu 1] [--nn-dn 2] [--bl]` | MoE デコードの自作カーネル (トレースの中で専門家を選ぶ) を torch と比較。実データの routing で、トレースを再実行しながら logits だけ替えて確かめ、時間も測る。T ≤ 8 はカーネル内の top-k、それより大きい T は ttnn.topk の経路 (`MOEDEC_ROUTE_MAX` で境界を変えられる)。`--bl` で DRAM バンクごとの配置と専用カーネル (`tsugumi/moe_bl.py`) を使う |
+| `bench_moe_dec_parts.py [--T 1,4,8] [--bl]` | MoE デコードの各部 (gate/up、down、combine) をそれぞれトレースで計測。`MOEDEC_*` / `MOEBL_NOREAD` / `MOEBL_DBG_C` で読み出しと計算を切り分けられる |
+| `bench_bank_read.py [--search N]` | DRAM の読み出し帯域を、1 コアが 1 バンクだけを読む形で測る。コアの選び方、1 バンクあたりのコア数、ブロックの大きさ、同時発行数を変えて比べる |
 | `bench_expert_matmul.py` / `bench_sparse_matmul.py` / `moe_probe_step.py` | MoE 移植の下調べ: tt-metal の DRAMStreamingExpertsMatmul・`ttnn.sparse_matmul` の計測、専門家抜きの 1 ステップの時間 (doc/12) |
 | `mtp_accept_cpu.py collect` / `mtp` | Qwen3.5 系 (MoE の Qwen3.6-35B-A3B と dense の Qwen3.8-27B) の MTP の下書きが何個受理されるかを、CPU で教師強制して推定。1 層ずつ読むので 31GB の RAM で動く (doc/12) |
 | `mmlarge.py [M ...]` | 大きい M の行列積 (`minimal_matmul` / `ttnn.linear`) を bfp4 重みで計測 |

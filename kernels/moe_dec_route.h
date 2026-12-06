@@ -111,8 +111,12 @@ inline uint16_t moe_q30_bf16(uint32_t w) {
 // (descending; ties: lower id first) -> ix[r*KS + j], softmax over them (== softmax over all, renormalized on the
 // top k) -> wt[r*KS + j] (bf16 bits).
 template <uint32_t T, uint32_t KS, uint32_t E>
-inline void moe_route(volatile uint16_t* lg, uint16_t* ix, uint16_t* wt) {
-    for (uint32_t r = 0; r < T; ++r) {
+inline void moe_route(volatile uint16_t* lg, uint16_t* ix, uint16_t* wt);
+
+// one row r of moe_route: ids -> ix[0..KS), weights -> wt[0..KS)
+template <uint32_t KS, uint32_t E, typename P>
+inline void moe_route_row(volatile uint16_t* lg, uint32_t r, P ix, P wt) {
+    {
         // keys start at 0 (below every value but -NaN): an element enters if its key beats the current k-th
         uint32_t key[KS];
         uint16_t id[KS], raw[KS];
@@ -157,9 +161,16 @@ inline void moe_route(volatile uint16_t* lg, uint16_t* ix, uint16_t* wt) {
         }
         const uint32_t inv = moe_recip_q30(S);  // 1/S in Q30 (S in Q30): w_j = ex_j * inv >> 30
         for (uint32_t j = 0; j < KS; ++j) {
-            ix[r * KS + j] = id[j];
-            wt[r * KS + j] = moe_q30_bf16((uint32_t)(((uint64_t)ex[j] * inv) >> 30));
+            ix[j] = id[j];
+            wt[j] = moe_q30_bf16((uint32_t)(((uint64_t)ex[j] * inv) >> 30));
         }
+    }
+}
+
+template <uint32_t T, uint32_t KS, uint32_t E>
+inline void moe_route(volatile uint16_t* lg, uint16_t* ix, uint16_t* wt) {
+    for (uint32_t r = 0; r < T; ++r) {
+        moe_route_row<KS, E>(lg, r, ix + r * KS, wt + r * KS);
     }
 }
 
