@@ -1,0 +1,118 @@
+"""Qwen4 PLE n-gram embedding on the host (doc/14): the hash of the 2- and 3-gram ending at each token, and row
+lookups in the 160M x 128 table.
+
+Hash (transformers qwen4_exp Qwen4ExpTextNGramEmbedding): for position t, the tokens t, t-1, t-2 of the same EOS
+segment (a token before the last EOS before t, or before the sequence start, is replaced by EOS), mixed as
+  m_n = tok_t * M0 ^ tok_{t-1} * M1 [^ tok_{t-2} * M2]   (int64, wrapping)
+and per head j of the n-gram's 8 heads: row = m_n mod size_j + offset_j. 16 rows of 128 = a [2048] embedding.
+
+Tables:
+  Int8Table      : scripts/convert_qwen4_ngram.py output on the SSD (int8 rows + one fp16 scale per row, ~0.6% error)
+  SafetensorsTable: the checkpoint's BF16 shards (exact; random reads from the HDD are slow: for references)"""
+import json
+import os
+
+import numpy as np
+import torch
+
+PLE_PREFIX = "model.language_model.layers.1.ple."
+SHARD_PREFIX = PLE_PREFIX + "ple_embedding.ngram_embedding.shard_"
+
+
+class NgramHash:
+    def __init__(self, sd, eos):
+        p = PLE_PREFIX + "ple_embedding."
+        self.mult = sd[p + "layer_multipliers"].long()
+        self.sizes = sd[p + "ngram_heads_vocab_sizes"].long()
+        self.offs = sd[p + "ngram_heads_offsets"].long()
+        self.eos = eos
+
+    def rows(self, history, toks):
+        """Table rows [len(toks), 16] for tokens toks following history (the sequence's earlier tokens; only the
+        last two matter)."""
+        seq = list(history[-2:]) + list(toks)
+        h0 = len(seq) - len(toks)
+        ids = torch.tensor(seq, dtype=torch.long)
+        n = len(toks)
+        # shifted tokens with the EOS rule: shift s is valid if none of the s tokens before t is EOS and t - s >= 0
+        # (history before the sequence start counts as EOS, as the reference pads its context with EOS)
+        sh = [ids[h0:]]
+        for s in (1, 2):
+            out = torch.full((n,), self.eos, dtype=torch.long)
+            for i in range(n):
+                t = h0 + i
+                if t - s >= 0 and all(int(ids[t - r]) != self.eos for r in range(1, s + 1)):
+                    out[i] = ids[t - s]
+            sh.append(out)
+        blocks = []
+        for ng in (2, 3):
+            m = sh[0] * self.mult[0]
+            for p in range(1, ng):
+                m = torch.bitwise_xor(m, sh[p] * self.mult[p])
+            a, b = (ng - 2) * 8, (ng - 1) * 8
+            blocks.append(torch.remainder(m.unsqueeze(-1), self.sizes[a:b].view(1, -1)) + self.offs[a:b].view(1, -1))
+        return torch.cat(blocks, -1)
+
+
+class Int8Table:
+    """int8 rows + fp16 per-row scales (scripts/convert_qwen4_ngram.py). The scales (320 MB, fp16) are held in RAM;
+    the rows (20 GB, on the SSD) are read with parallel preads: 64 cold random rows (one T=4 step) took ~27 ms read
+    one after the other through np.memmap, ~1 ms in parallel (the NVMe answers many requests at once)."""
+
+    def __init__(self, path, threads=32):
+        from concurrent.futures import ThreadPoolExecutor
+
+        meta = json.load(open(os.path.join(path, "ngram.json")))
+        self.N, self.D = meta["rows"], meta["dim"]
+        self.fd = os.open(os.path.join(path, "ngram_int8.bin"), os.O_RDONLY)
+        self.s = torch.from_numpy(np.fromfile(os.path.join(path, "ngram_scale.f16"), dtype=np.float16))
+        assert len(self.s) == self.N
+        self.threads = threads
+        self.pool = ThreadPoolExecutor(threads)
+
+    def _read(self, rs):
+        fd, D = self.fd, self.D
+        return b"".join([os.pread(fd, D, r * D) for r in rs])
+
+    def lookup(self, rows):
+        """rows [n, 16] -> [n, 16 * D] float32. The rows go to the threads in a few slices (one task per row cost
+        ~19 us of pool overhead each: 0.6 s for a 2,048-token chunk)."""
+        flat = rows.reshape(-1)
+        fl = flat.tolist()
+        k = max(1, min(self.threads * 4, len(fl)))
+        step = -(-len(fl) // k)
+        bufs = list(self.pool.map(self._read, [fl[i:i + step] for i in range(0, len(fl), step)]))
+        q = torch.frombuffer(bytearray(b"".join(bufs)), dtype=torch.int8).view(len(fl), self.D).float()
+        return (q * self.s[flat].float()[:, None]).view(rows.shape[0], -1)
+
+
+class SafetensorsTable:
+    """BF16 rows straight from the checkpoint's shard tensors (np.memmap at their data offsets)."""
+
+    def __init__(self, model_dir):
+        wm = json.load(open(os.path.join(model_dir, "model.safetensors.index.json")))["weight_map"]
+        self.parts = []
+        s = 0
+        while f"{SHARD_PREFIX}{s}.weight" in wm:
+            k = f"{SHARD_PREFIX}{s}.weight"
+            fn = os.path.join(model_dir, wm[k])
+            with open(fn, "rb") as f:
+                n = int.from_bytes(f.read(8), "little")
+                hdr = json.loads(f.read(n))
+            info = hdr[k]
+            assert info["dtype"] == "BF16"
+            rows, D = info["shape"]
+            self.parts.append(np.memmap(fn, dtype=np.uint16, mode="r", offset=8 + n + info["data_offsets"][0],
+                                        shape=(rows, D)))
+            s += 1
+        self.per = self.parts[0].shape[0]
+        self.D = self.parts[0].shape[1]
+        assert all(p.shape[0] == self.per for p in self.parts[:-1])
+
+    def lookup(self, rows):
+        flat = rows.reshape(-1).tolist()
+        out = np.empty((len(flat), self.D), dtype=np.uint16)
+        for i, r in enumerate(flat):
+            out[i] = self.parts[r // self.per][r % self.per]
+        t = torch.from_numpy(out.astype(np.int32) << 16).view(torch.float32)
+        return t.view(rows.shape[0], -1)

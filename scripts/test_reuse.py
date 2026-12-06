@@ -1,5 +1,5 @@
 """Conversation reuse: 3 turns (thinking off / on) through Generator; reuse kind, TTFT, snapshot time,
-and the reply with reuse vs from scratch.  python scripts/test_reuse.py"""
+and the reply with reuse vs from scratch.  python scripts/test_reuse.py [--off] [--qwen4]"""
 import os as _os, sys as _sys
 _sys.path.insert(0, _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))  # repo root, for `import tsugumi`
 import faulthandler, sys, time, torch, ttnn
@@ -9,14 +9,21 @@ import tsugumi.paths as tsugumi_paths
 from tsugumi.model import Precision, Qwen35Engine
 from tsugumi.generator import Generator
 
-tok = AutoTokenizer.from_pretrained(tsugumi_paths.MODEL)
+QWEN4 = "--qwen4" in sys.argv
+Q4 = "/mnt/HDD/qwen4-35b-a3b"
+tok = AutoTokenizer.from_pretrained(Q4 + "/tokenizer-compat" if QWEN4 else tsugumi_paths.MODEL)
 enc = lambda m, th: (lambda x: x if isinstance(x, list) else x["input_ids"])(
     tok.apply_chat_template(m, add_generation_prompt=True, enable_thinking=th))
 doc = open("/mnt/HDD/eval/ja_wiki.txt").read()[:5000]
 turns = [doc + "\n\nこの文章の要点を1文で。", "標高は何メートル？", "最後に噴火したのはいつ？"]
 dev = ttnn.open_device(device_id=0, trace_region_size=512 << 20, l1_small_size=24576)
 try:
-    eng = Qwen35Engine(dev, tsugumi_paths.MODEL, Precision("bfp4"), f"{tsugumi_paths.CACHE}/bfp4", max_seq=16384, log=lambda *a: None)
+    if QWEN4:
+        from tsugumi.qwen4.engine import Qwen4Engine
+        eng = Qwen4Engine(dev, Q4, Precision("bfp4", gdn_in="bfp8", gdn_out="bfp8", attn_qkvg="bfp8", attn_o="bfp8"),
+                          "/mnt/HDD/models/qe_cache/Qwen4-35B-A3B/bfp4", max_seq=8192, log=lambda *a: None)
+    else:
+        eng = Qwen35Engine(dev, tsugumi_paths.MODEL, Precision("bfp4"), f"{tsugumi_paths.CACHE}/bfp4", max_seq=16384, log=lambda *a: None)
     eng.init_spec(4, mtp=True); eng.init_prefill(32); eng.init_large_prefill(1024); eng.capture_all()
     gen = Generator(eng)
     base = dev.num_program_cache_entries()

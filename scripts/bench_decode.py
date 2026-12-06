@@ -5,7 +5,9 @@
 the prompt ids and generated tokens (greedy output does not depend on the drafts: for offline simulations).
 Prompts: Japanese / English prose, code, a tool-free chat answer, with and without thinking. Prints per prompt the
 decode rate and tokens per verify step, then the total (tokens / decode time) and the mean of per-prompt rates.
-Settings come from the environment like the server (TSUGUMI_KV_DTYPE, TSUGUMI_DRAFT_VOCAB, ...)."""
+Settings come from the environment like the server (TSUGUMI_KV_DTYPE, TSUGUMI_DRAFT_VOCAB, ...).
+--qwen4: Qwen4-35B-A3B (tsugumi/qwen4/engine.py; GDN / attention bfp8, max_seq 4096: dense attention, exact up to
+2,051 tokens)."""
 import os as _os, sys as _sys
 _sys.path.insert(0, _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))  # repo root, for `import tsugumi`
 import sys, time
@@ -44,16 +46,27 @@ if "--copy" in sys.argv:
     PROMPTS = COPY
 elif "--all" in sys.argv:
     PROMPTS = PROMPTS + COPY
-tok = AutoTokenizer.from_pretrained(tsugumi_paths.MODEL)
+QWEN4 = "--qwen4" in sys.argv
+if QWEN4:
+    Q4 = "/mnt/HDD/qwen4-35b-a3b"
+    tok = AutoTokenizer.from_pretrained(Q4 + "/tokenizer-compat")  # plain tokenizer files (no custom code)
+else:
+    tok = AutoTokenizer.from_pretrained(tsugumi_paths.MODEL)
 dev = ttnn.open_device(device_id=0, trace_region_size=512 << 20, l1_small_size=24576)
 try:
-    eng = Qwen35Engine(dev, tsugumi_paths.MODEL, Precision("bfp4"), f"{tsugumi_paths.CACHE}/bfp4", max_seq=16384,
-                       log=lambda *a: None)
+    if QWEN4:
+        from tsugumi.qwen4.engine import Qwen4Engine
+        eng = Qwen4Engine(dev, Q4, Precision("bfp4", gdn_in="bfp8", gdn_out="bfp8", attn_qkvg="bfp8", attn_o="bfp8"),
+                          "/mnt/HDD/models/qe_cache/Qwen4-35B-A3B/bfp4", max_seq=4096, log=lambda *a: None)
+    else:
+        eng = Qwen35Engine(dev, tsugumi_paths.MODEL, Precision("bfp4"), f"{tsugumi_paths.CACHE}/bfp4", max_seq=16384,
+                           log=lambda *a: None)
     tv = int(env("VERIFY_T", "8"))
     eng.init_spec(4, mtp=True, verify_T=tv or None); eng.init_prefill(32)
     if tv:
         eng.init_verify(tv)
-    eng.init_large_prefill(1024); eng.capture_all()
+    eng.init_large_prefill(1024)
+    eng.capture_all()
     gen = Generator(eng)
     tot_n = tot_t = 0.0
     dump = {}
