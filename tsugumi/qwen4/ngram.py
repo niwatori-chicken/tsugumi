@@ -30,7 +30,27 @@ class NgramHash:
 
     def rows(self, history, toks):
         """Table rows [len(toks), 16] for tokens toks following history (the sequence's earlier tokens; only the
-        last two matter)."""
+        last two matter). Vectorized (the per-token loop took ~14 ms for 2,048 tokens: _rows_loop, the reference)."""
+        seq = np.asarray(list(history[-2:]) + list(toks), dtype=np.int64)
+        h0 = len(seq) - len(toks)
+        n = len(toks)
+        t = np.arange(h0, h0 + n)
+        noeos = seq != self.eos
+        sh = [torch.from_numpy(seq[h0:].copy())]
+        ok = np.ones(n, dtype=bool)
+        for s in (1, 2):  # shift s valid if t - s >= 0 and none of the s tokens before t is EOS
+            ok &= (t - s >= 0) & noeos[np.maximum(t - s, 0)]
+            sh.append(torch.from_numpy(np.where(ok, seq[np.maximum(t - s, 0)], self.eos)))
+        blocks = []
+        for ng in (2, 3):
+            m = sh[0] * self.mult[0]
+            for p in range(1, ng):
+                m = torch.bitwise_xor(m, sh[p] * self.mult[p])
+            a, b = (ng - 2) * 8, (ng - 1) * 8
+            blocks.append(torch.remainder(m.unsqueeze(-1), self.sizes[a:b].view(1, -1)) + self.offs[a:b].view(1, -1))
+        return torch.cat(blocks, -1)
+
+    def _rows_loop(self, history, toks):
         seq = list(history[-2:]) + list(toks)
         h0 = len(seq) - len(toks)
         ids = torch.tensor(seq, dtype=torch.long)
@@ -73,10 +93,32 @@ def _libc_preadv2():
 _preadv2, _IOVec = _libc_preadv2()
 
 
+def _native_gather():
+    """ngram_gather.c built into ~/.cache/tsugumi (once) and loaded; None if that fails (the Python path is used)."""
+    import ctypes
+    import subprocess
+    src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ngram_gather.c")
+    d = os.path.join(os.path.expanduser("~"), ".cache", "tsugumi")
+    so = os.path.join(d, "ngram_gather.so")
+    try:
+        if not os.path.exists(so) or os.path.getmtime(so) < os.path.getmtime(src):
+            os.makedirs(d, exist_ok=True)
+            subprocess.run(["gcc", "-O2", "-shared", "-fPIC", "-pthread", "-o", so + ".tmp", src], check=True,
+                           capture_output=True)
+            os.replace(so + ".tmp", so)
+        f = ctypes.CDLL(so).gather
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    f.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
+    f.restype = ctypes.c_int
+    return f
+
+
 class Int8Table:
     """int8 rows + fp16 per-row scales (scripts/convert_qwen4_ngram.py). The scales (320 MB, fp16) are held in RAM;
     the rows (20 GB, on the SSD) are read with parallel preads: 64 cold random rows (one T=4 step) took ~27 ms read
-    one after the other through np.memmap, ~1 ms in parallel (the NVMe answers many requests at once)."""
+    one after the other through np.memmap, ~1 ms in parallel (the SSD answers many requests at once; this SATA one
+    ~100K random reads/s: a cold 2,048-token chunk's 32,768 rows take ~320 ms whatever the threads, doc/14)."""
 
     def __init__(self, path, threads=32):
         from concurrent.futures import ThreadPoolExecutor
@@ -84,10 +126,14 @@ class Int8Table:
         meta = json.load(open(os.path.join(path, "ngram.json")))
         self.N, self.D = meta["rows"], meta["dim"]
         self.fd = os.open(os.path.join(path, "ngram_int8.bin"), os.O_RDONLY)
+        if os.environ.get("QWEN4_NGRAM_RANDOM", "1") == "1":  # no readahead around each 128 B row (random reads)
+            os.posix_fadvise(self.fd, 0, 0, os.POSIX_FADV_RANDOM)
         self.s = torch.from_numpy(np.fromfile(os.path.join(path, "ngram_scale.f16"), dtype=np.float16))
         assert len(self.s) == self.N
         self.threads = threads
         self.pool = ThreadPoolExecutor(threads)
+        self.native = _native_gather() if os.environ.get("QWEN4_NGRAM_NATIVE", "1") == "1" else None
+        self.cold = 0  # rows read from the SSD (native path)
 
     def _read(self, rs):
         fd, D = self.fd, self.D
@@ -123,6 +169,11 @@ class Int8Table:
         """rows [n, 16] -> [n, 16 * D] float32. The rows go to the threads in a few slices (one task per row cost
         ~19 us of pool overhead each: 0.6 s for a 2,048-token chunk)."""
         flat = rows.reshape(-1)
+        if self.native is not None and flat.numel() >= 1024:  # prefill chunks (decode steps: the pool below)
+            r64 = flat.to(torch.int64).contiguous()
+            q = torch.empty(len(r64), self.D, dtype=torch.int8)
+            self.cold += self.native(self.fd, r64.data_ptr(), len(r64), self.D, q.data_ptr(), int(os.environ.get("QWEN4_NGRAM_THREADS", "32")))
+            return (q.float() * self.s[flat].float()[:, None]).view(rows.shape[0], -1)
         fl = flat.tolist()
         buf, miss = self._read_cached(fl) if _preadv2 is not None else (bytearray(len(fl) * self.D), range(len(fl)))
         if miss:
