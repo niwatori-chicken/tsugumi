@@ -17,6 +17,7 @@ import torch
 
 PLE_PREFIX = "model.language_model.layers.1.ple."
 SHARD_PREFIX = PLE_PREFIX + "ple_embedding.ngram_embedding.shard_"
+_RWF_NOWAIT = 8  # linux/fs.h (os.preadv's flags are unavailable in this Python build: libc preadv2 via ctypes)
 
 
 class NgramHash:
@@ -54,6 +55,24 @@ class NgramHash:
         return torch.cat(blocks, -1)
 
 
+def _libc_preadv2():
+    import ctypes
+
+    class IOVec(ctypes.Structure):
+        _fields_ = [("base", ctypes.c_void_p), ("len", ctypes.c_size_t)]
+
+    try:
+        f = ctypes.CDLL(None, use_errno=True).preadv2
+    except (OSError, AttributeError):
+        return None, IOVec
+    f.argtypes = [ctypes.c_int, ctypes.POINTER(IOVec), ctypes.c_int, ctypes.c_long, ctypes.c_int]
+    f.restype = ctypes.c_ssize_t
+    return f, IOVec
+
+
+_preadv2, _IOVec = _libc_preadv2()
+
+
 class Int8Table:
     """int8 rows + fp16 per-row scales (scripts/convert_qwen4_ngram.py). The scales (320 MB, fp16) are held in RAM;
     the rows (20 GB, on the SSD) are read with parallel preads: 64 cold random rows (one T=4 step) took ~27 ms read
@@ -74,15 +93,47 @@ class Int8Table:
         fd, D = self.fd, self.D
         return b"".join([os.pread(fd, D, r * D) for r in rs])
 
+    def _prefetch(self, fl):
+        D = self.D
+        for r in fl:
+            os.posix_fadvise(self.fd, r * D, D, os.POSIX_FADV_WILLNEED)
+
+    def prefetch(self, rows):
+        """Start reading rows into the page cache, on a pool thread (no wait: ~12 us of syscall per row): the MTP
+        passes run while the next step's rows arrive."""
+        self.pool.submit(self._prefetch, rows.reshape(-1).tolist())
+
+    def _read_cached(self, fl):
+        """The rows already in the page cache into one buffer, one after the other (preadv2 with RWF_NOWAIT: ~1 us
+        each, against ~8 us per row of thread-pool overhead) -> (buffer, indices of the rows not in the cache)."""
+        import ctypes
+
+        D = self.D
+        buf = bytearray(len(fl) * D)
+        base = ctypes.addressof((ctypes.c_char * len(buf)).from_buffer(buf))
+        iov = _IOVec(0, D)
+        miss = []
+        for i, r in enumerate(fl):
+            iov.base = base + i * D
+            if _preadv2(self.fd, ctypes.byref(iov), 1, r * D, _RWF_NOWAIT) != D:
+                miss.append(i)
+        return buf, miss
+
     def lookup(self, rows):
         """rows [n, 16] -> [n, 16 * D] float32. The rows go to the threads in a few slices (one task per row cost
         ~19 us of pool overhead each: 0.6 s for a 2,048-token chunk)."""
         flat = rows.reshape(-1)
         fl = flat.tolist()
-        k = max(1, min(self.threads * 4, len(fl)))
-        step = -(-len(fl) // k)
-        bufs = list(self.pool.map(self._read, [fl[i:i + step] for i in range(0, len(fl), step)]))
-        q = torch.frombuffer(bytearray(b"".join(bufs)), dtype=torch.int8).view(len(fl), self.D).float()
+        buf, miss = self._read_cached(fl) if _preadv2 is not None else (bytearray(len(fl) * self.D), range(len(fl)))
+        if miss:
+            mr = [fl[i] for i in miss]
+            k = max(1, min(self.threads * 4, len(mr)))
+            step = -(-len(mr) // k)
+            data = b"".join(self.pool.map(self._read, [mr[i:i + step] for i in range(0, len(mr), step)]))
+            D = self.D
+            for j, i in enumerate(miss):
+                buf[i * D:(i + 1) * D] = data[j * D:(j + 1) * D]
+        q = torch.frombuffer(buf, dtype=torch.int8).view(len(fl), self.D).float()
         return (q * self.s[flat].float()[:, None]).view(rows.shape[0], -1)
 
 

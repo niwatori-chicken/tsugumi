@@ -11,6 +11,8 @@ where R_g [rows, G] are the routing weights of the group's experts and X_g [G, N
 expert j's weight over its I columns. The sum over the group's experts is the down matmul's K loop.
 Routing weights: softmax over the logits >= the k-th largest one (== softmax over all, renormalized over top k).
 TSUGUMI_MOE_ROUTED=0 skips the routed experts (shared expert + router only)."""
+import os
+
 import torch
 import ttnn
 
@@ -108,11 +110,34 @@ class MoEDecode:
         # bank-local layout (tsugumi/moe_bl.py): built on the device from the cached interleaved stacks, which are
         # then freed (decode streams one bank per core; prefill's MoEGemm addresses the same layout)
         self.bl = env("MOE_BL", "1") == "1"
+        # the shared expert as expert E of the bank-local weights (decode modes with the top k in the kernel: one
+        # more slot, no shared-expert ops and no combine op); only when its own weights are bfp4 too (no change of
+        # precision: Qwen3.6's "mixed" keeps its down projection bfp8)
+        self.shared_in = (self.bl and env("MOE_SHARED_IN", "1") == "1" and self.shared.w1.N == I
+                          and prec["mlp_gu"] == dt and prec["mlp_down"] == dt)
         if self.bl:
             from .moe_bl import to_bank_layout
-            gu_bl, dn_bl = to_bank_layout(dev, self.w_gu, self.w_dn, H, I, E)
+            sh = None
+            if self.shared_in:
+                sp = prefix + "shared_expert."
+                cs = (f"{cache_prefix}.exC.sgu", f"{cache_prefix}.exC.sdn")
+                w = None
+                if not has_cache(cs[0], dt):  # [H, 2I]: gate columns then up columns
+                    w = torch.cat([sd[sp + "gate_proj.weight"], sd[sp + "up_proj.weight"]], 0).T.contiguous()
+                    w = w.reshape(1, 1, H, 2 * I).to(torch.bfloat16)
+                s_gu = load_or_convert(dev, w, dt, _DRAM, cs[0])
+                w = None
+                if not has_cache(cs[1], dt):  # [I, H]
+                    w = sd[sp + "down_proj.weight"].T.contiguous().reshape(1, 1, I, H).to(torch.bfloat16)
+                s_dn = load_or_convert(dev, w, dt, _DRAM, cs[1])
+                del w
+                sh = (s_gu, s_dn)
+            gu_bl, dn_bl = to_bank_layout(dev, self.w_gu, self.w_dn, H, I, E, shared=sh)
             ttnn.deallocate(self.w_gu)
             ttnn.deallocate(self.w_dn)
+            if sh is not None:
+                ttnn.deallocate(sh[0])
+                ttnn.deallocate(sh[1])
             self.w_gu, self.w_dn = gu_bl, dn_bl
         self.dec = {}  # T -> MoEDecodeExperts / MoEDecodeBL (T-row decode modes)
         self.eng = None  # set by the engine (current mode's T)
@@ -268,9 +293,18 @@ class MoEDecode:
         T = self.eng.T
         me = self.dec.get(T)
         if me is None:
-            me = self.dec[T] = (MoEDecodeBL if self.bl else MoEDecodeExperts)(self.dev, self.H, self.I, self.E,
-                                                                            self.k, T)
+            if self.bl:
+                sh = self.shared_in and T <= int(os.environ.get("MOEDEC_ROUTE_MAX", "8"))  # top k in the kernel
+                me = MoEDecodeBL(self.dev, self.H, self.I, self.E, self.k, T, shared_in=sh)
+            else:
+                me = MoEDecodeExperts(self.dev, self.H, self.I, self.E, self.k, T)
+            self.dec[T] = me
         xi = ttnn.to_memory_config(x, _L1)  # the kernels read interleaved tensors
+        if getattr(me, "shared_in", False):
+            out = me(xi, r, self.w_gu, self.w_dn)  # routed + shared * sigmoid(gate): the shared expert is a slot
+            ttnn.deallocate(xi)
+            ttnn.deallocate(r)
+            return out
         s = self.shared(x)  # [1,1,32,>=H] L1 interleaved
         out = me(xi, r, self.w_gu, self.w_dn, shared=s)  # routed + shared * sigmoid(gate)
         ttnn.deallocate(xi)

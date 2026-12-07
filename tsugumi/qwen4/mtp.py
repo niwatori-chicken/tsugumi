@@ -13,6 +13,7 @@ import torch
 import ttnn
 
 from ..attn import AttnDecode
+from .qsa_attn import Qwen4Attn, use_fp8_kv
 from ..env import env
 from ..model import MTPHead
 from ..moe import make_mlp
@@ -40,8 +41,9 @@ class Qwen4MTP(MTPHead):
         self.gr_attn = GatedResidual(cx, sd, lp + "attn_hyper_connection.", f"{c}.hc_attn.{hc_tag}")
         self.gr_mlp = GatedResidual(cx, sd, lp + "mlp_hyper_connection.", f"{c}.hc_mlp.{hc_tag}")
         self.mixer = GatedResidual(cx, sd, p + "hyper_connection_mixer.", f"{c}.mixer.{hc_tag}", combine=False)
-        self.attn = AttnDecode(dev, sd, lp + "self_attn.", tc, eng.max_seq, wdtype=prec["attn_qkvg"],
-                               cache_prefix=c + ".attn")
+        Attn = Qwen4Attn if use_fp8_kv() else AttnDecode
+        self.attn = Attn(dev, sd, lp + "self_attn.", tc, eng.max_seq, wdtype=prec["attn_qkvg"],
+                         cache_prefix=c + ".attn")
         self.mlp = make_mlp(dev, sd, lp + "mlp.", H, tc, prec, c + ".mlp")
         self.x_emb = ttnn.from_torch(torch.zeros(1, 1, 32, H), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
                                      device=dev, memory_config=_L1)
@@ -91,12 +93,13 @@ class Qwen4MTP(MTPHead):
         h = ttnn.add(hh, er, memory_config=_L1)
         ttnn.deallocate(hh)
         ttnn.deallocate(er)
+        pend = None
         for gr, fn in ((self.gr_attn, lambda x: self.attn.forward_spec(x, e.sh)), (self.gr_mlp, self.mlp)):
-            h = e._block(h, gr, fn, lambda _: None, ("", ""))  # frees the old h
+            h, pend = e._block(h, gr, fn, lambda _: None, ("", ""), pend)  # frees the old h
+        y, h = e._final_mixer(h, pend, self.mixer)
         hd = ttnn.to_memory_config(h, _DRAM)
         ttnn.copy(hd, e.hid_src)  # the next chained pass's input
         ttnn.deallocate(hd)
-        y, _ = self.mixer(h)
         ttnn.deallocate(h)
         yr = ttnn.to_memory_config(y, e.resid_mem)
         ttnn.deallocate(y)
@@ -112,11 +115,14 @@ class Qwen4MTP(MTPHead):
             x[0, 0, :len(tokens)] = e.embed_rows(tokens)
         ttnn.copy_host_to_device_tensor(
             ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, memory_config=_L1), self.x_emb)
-        M = torch.zeros(1, 1, e.cx.R, e.cx.R)
-        for s in range(e.HC):
-            for i, r in enumerate(sel_rows):
-                M[0, 0, s * 32 + i, s * 32 + r] = 1.0
-        ttnn.copy_host_to_device_tensor(ttnn.from_torch(M, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT), self.m_sel)
+        def sel():
+            M = torch.zeros(1, 1, e.cx.R, e.cx.R)
+            for s in range(e.HC):
+                for i, r in enumerate(sel_rows):
+                    M[0, 0, s * 32 + i, s * 32 + r] = 1.0
+            return M
+
+        ttnn.copy_host_to_device_tensor(e._host_tensor(("mtp_sel", tuple(sel_rows)), sel), self.m_sel)
         e._set_positions(pos)
         tr = self.traces.get(e.key)
         if tr is not None:
@@ -124,6 +130,14 @@ class Qwen4MTP(MTPHead):
             out = tr[1]
         else:
             out = self.forward()
+        # while the pass runs: the n-gram rows of its last token, an input of the next verify step (the current
+        # token, or a draft of the chain). The tokens before pos: this chain's (a hint only: set_inputs_spec
+        # hashes the real history)
+        seq = getattr(self, "_seq", [])
+        base = seq[:pos] if len(seq) >= pos else e.toks[:pos]
+        self._seq = base + list(tokens)
+        if tokens:
+            e.prefetch_ngram(base + list(tokens[:-1]), [tokens[-1]])
         am = ttnn.to_torch(out[1]).reshape(-1)[: e.T]
         if self.vocab_map is not None:
             return [self.vocab_map[int(v)] for v in am]

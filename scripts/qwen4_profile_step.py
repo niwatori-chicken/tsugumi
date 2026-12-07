@@ -2,7 +2,7 @@
 
   TT_METAL_DEVICE_PROFILER=1 python -m tracy -r -p --no-capture-tool scripts/qwen4_profile_step.py [T=4] [P0=300]
       [--layers 8] [--prec gdn_in=bfp8,...]
-  python scripts/qwen4_profile_step.py --summary [CSV=generated/profiler/.logs/cpp_device_perf_report.csv]
+  python scripts/qwen4_profile_step.py --summary [CSV=generated/profiler/.logs/cpp_device_perf_report.csv] [--part moe]
 --layers: only the first N layers (default 8: the device profiler's buffers overflow on a full step of ~2,500 ops).
 The profiled step runs eagerly with a device synchronization and a 5 ms pause after each part
 (Qwen4Engine.forward_spec(mark=...)); the summary splits the ops at those gaps and adds the device kernel time per
@@ -20,7 +20,7 @@ LABELS = "/tmp/qwen4_profile_labels.json"
 
 
 def summary():
-    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    args = [a for i, a in enumerate(sys.argv[1:]) if not a.startswith("--") and sys.argv[i] != "--part"]
     path = args[0] if args else "generated/profiler/.logs/cpp_device_perf_report.csv"
     rows = []
     with open(path) as f:
@@ -56,6 +56,11 @@ def summary():
         top = ", ".join(f"{n} {v:.0f}" for n, v in names[lab].most_common(4))
         print(f"{lab:8s} {t:8.0f} {t / allt:6.1%} {ops[lab]:5d}  {top}")
     print(f"total device kernel time {allt / 1e3:.2f} ms, {sum(ops.values())} ops")
+    if "--part" in sys.argv:  # the ops of every occurrence of one part, in order (e.g. --part moe)
+        want = sys.argv[sys.argv.index("--part") + 1]
+        for i, (lab, sg) in enumerate(zip(labels, segs)):
+            if lab == want:
+                print(f"-- {lab} #{i}: " + ", ".join(f"{r['name']} {r['dur'] / 1e3:.1f}" for r in sg))
 
 
 def main():

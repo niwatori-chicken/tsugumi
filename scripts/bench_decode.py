@@ -6,11 +6,11 @@ the prompt ids and generated tokens (greedy output does not depend on the drafts
 Prompts: Japanese / English prose, code, a tool-free chat answer, with and without thinking. Prints per prompt the
 decode rate and tokens per verify step, then the total (tokens / decode time) and the mean of per-prompt rates.
 Settings come from the environment like the server (TSUGUMI_KV_DTYPE, TSUGUMI_DRAFT_VOCAB, ...).
---qwen4: Qwen4-35B-A3B (tsugumi/qwen4/engine.py; GDN / attention bfp8, max_seq 4096: dense attention, exact up to
-2,051 tokens)."""
+--qwen4: Qwen4-35B-A3B (tsugumi/qwen4/engine.py; GDN / attention bfp8; max_seq from QWEN4_MAXSEQ, default 4096;
+the QSA indexer unless QWEN4_QSA=0)."""
 import os as _os, sys as _sys
 _sys.path.insert(0, _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))  # repo root, for `import tsugumi`
-import sys, time
+import os, sys, time
 import ttnn
 from transformers import AutoTokenizer
 import tsugumi.paths as tsugumi_paths
@@ -57,7 +57,8 @@ try:
     if QWEN4:
         from tsugumi.qwen4.engine import Qwen4Engine
         eng = Qwen4Engine(dev, Q4, Precision("bfp4", gdn_in="bfp8", gdn_out="bfp8", attn_qkvg="bfp8", attn_o="bfp8"),
-                          "/mnt/HDD/models/qe_cache/Qwen4-35B-A3B/bfp4", max_seq=4096, log=lambda *a: None)
+                          "/mnt/HDD/models/qe_cache/Qwen4-35B-A3B/bfp4",
+                          max_seq=int(os.environ.get("QWEN4_MAXSEQ", "4096")), log=lambda *a: None)
     else:
         eng = Qwen35Engine(dev, tsugumi_paths.MODEL, Precision("bfp4"), f"{tsugumi_paths.CACHE}/bfp4", max_seq=16384,
                            log=lambda *a: None)
@@ -70,7 +71,7 @@ try:
     gen = Generator(eng)
     tot_n = tot_t = 0.0
     dump = {}
-    rates = []
+    rates, msps = [], []
     for name, text, think in PROMPTS:
         ids = tok.apply_chat_template([{"role": "user", "content": text}], add_generation_prompt=True,
                                       enable_thinking=think)
@@ -96,9 +97,12 @@ try:
         tot_n += n
         tot_t += dt
         rates.append(r)
+        msps.append(1e3 * tps / r)  # ms per step: the speed itself (tok/s also moves with the acceptance, and
+        # greedy text diverges with any numerical change)
         ngs = f"  n-gram steps {st.get('ngram_steps', 0)}/{st['steps']}" if "ngram_steps" in st else ""
-        print(f"  {name:9s} {n:4d} tok  {r:5.1f} tok/s  {tps:.2f} tok/step{ngs}", flush=True)
-    print(f"total {tot_n / tot_t:.1f} tok/s, mean of prompts {sum(rates) / len(rates):.1f} tok/s", flush=True)
+        print(f"  {name:9s} {n:4d} tok  {r:5.1f} tok/s  {tps:.2f} tok/step  {msps[-1]:5.2f} ms/step{ngs}", flush=True)
+    print(f"total {tot_n / tot_t:.1f} tok/s, mean of prompts {sum(rates) / len(rates):.1f} tok/s, "
+          f"mean step {sum(msps) / len(msps):.2f} ms", flush=True)
     if "--dump" in sys.argv:  # prompt ids and generated tokens per prompt (for offline draft simulations)
         import torch
         torch.save(dump, sys.argv[sys.argv.index("--dump") + 1])

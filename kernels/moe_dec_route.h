@@ -107,6 +107,14 @@ inline uint16_t moe_q30_bf16(uint32_t w) {
     return (uint16_t)((ex << 7) | (m & 0x7F));
 }
 
+// sigmoid of a bf16 logit -> bf16 (fixed point: 1 / (1 + e^-|x|), mirrored for x < 0)
+inline uint16_t moe_sigmoid_bf16(uint16_t b) {
+    const int32_t x = moe_q16(b);
+    const uint32_t e = moe_exp_q30(x < 0 ? x : -x);  // e^-|x|, Q30
+    const uint32_t inv = moe_recip_q30((1ull << 30) + e);  // 1 / (1 + e^-|x|), Q30
+    return moe_q30_bf16(x >= 0 ? inv : (uint32_t)(((uint64_t)e * inv) >> 30));
+}
+
 // lg: the E/32 bf16 tiles of row tile 0 of the router logits, consecutive. For rows r < T: the KS largest logits
 // (descending; ties: lower id first) -> ix[r*KS + j], softmax over them (== softmax over all, renormalized on the
 // top k) -> wt[r*KS + j] (bf16 bits).

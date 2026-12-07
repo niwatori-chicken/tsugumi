@@ -1,4 +1,6 @@
-"""Unit test: fused post-conv GDN kernel vs torch (random data). python scripts/test_gdn_fused.py T [steps]"""
+"""Unit test: fused post-conv GDN kernel vs torch (random data). python scripts/test_gdn_fused.py T [steps]
+Env: NV (value heads, 48; 32 = Qwen4), VSPLIT (cores per head), SNAP_ALL, GDECAY (gate decay scale, 0.5; 0.01 = long
+memory: the state drift over many steps shows the precision of the state update)."""
 import os as _os, sys as _sys
 _sys.path.insert(0, _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))  # repo root, for `import tsugumi`
 import os
@@ -11,7 +13,7 @@ import ttnn
 
 from tsugumi.gdn_kernel import GDNFusedKernel
 
-NK, NV, D = 16, 48, 128
+NK, NV, D = 16, int(os.environ.get("NV", "48")), 128  # NV=32: Qwen4-35B-A3B; VSPLIT=2: 2 cores per head
 KD, VD = NK * D, NV * D
 QKV = 2 * KD + VD
 
@@ -27,7 +29,8 @@ def main():
     dev = ttnn.open_device(device_id=0, trace_region_size=64 << 20, l1_small_size=24576)
     try:
         dbg = int(sys.argv[3]) if len(sys.argv) > 3 else 0
-        kern = GDNFusedKernel(dev, NV, NK, T, QKV, KD, dbg=dbg, snap_all=os.environ.get("SNAP_ALL", "1") == "1")
+        kern = GDNFusedKernel(dev, NV, NK, T, QKV, KD, dbg=dbg, snap_all=os.environ.get("SNAP_ALL", "1") == "1",
+                              vsplit=int(os.environ.get("VSPLIT", "1")))
         w = 1 + 0.2 * torch.randn(D)
         C = GDNFusedKernel.make_consts(dev, w, T)
         S = torch.randn(NV, D, D) * 0.05
@@ -39,11 +42,11 @@ def main():
         for step in range(steps):
             x = torch.randn(T, QKV).bfloat16().float()
             z = torch.randn(T, VD).bfloat16().float()
-            eg = torch.exp(-torch.rand(T, NV) * 0.5)
+            eg = torch.exp(-torch.rand(T, NV) * float(os.environ.get("GDECAY", "0.5")))
             beta = torch.rand(T, NV)
             # reference
-            q = (F.normalize(x[:, :KD].view(T, NK, D), dim=-1, eps=1e-6) * D**-0.5).repeat_interleave(3, 1)
-            k = F.normalize(x[:, KD:2 * KD].view(T, NK, D), dim=-1, eps=1e-6).repeat_interleave(3, 1)
+            q = (F.normalize(x[:, :KD].view(T, NK, D), dim=-1, eps=1e-6) * D**-0.5).repeat_interleave(NV // NK, 1)
+            k = F.normalize(x[:, KD:2 * KD].view(T, NK, D), dim=-1, eps=1e-6).repeat_interleave(NV // NK, 1)
             v = x[:, 2 * KD:].view(T, NV, D)
             outs = []
             for t in range(T):
@@ -56,9 +59,9 @@ def main():
             ref = torch.stack(outs)
             X = torch.zeros(1, 1, 32, QKV)
             X[0, 0, :T] = x
-            Y = torch.zeros(1, 1, 32, QKV + VD + 96)
+            Y = torch.zeros(1, 1, 32, QKV + VD + 2 * NV)
             Y[0, 0, :T, QKV:QKV + VD] = z
-            GB = torch.zeros(1, 1, 32, 96)
+            GB = torch.zeros(1, 1, 32, -(-2 * NV // 32) * 32)
             GB[0, 0, :T, :NV] = eg
             GB[0, 0, :T, NV:] = beta
             Xt = ttnn.from_torch(X, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.L1_MEMORY_CONFIG)
@@ -75,7 +78,7 @@ def main():
                 print("ref kn row0:", kn[0, :7], " ref q row0", x[0, :7])
                 break
             s = ttnn.to_torch(St)[0, slot * NV:(slot + 1) * NV]
-            print(f"step {step}: out pcc {pcc(got, ref):.6f} maxerr {(got - ref).abs().max():.3e} "
+            if step % 50 == 49 or step < 1: print(f"step {step}: out pcc {pcc(got, ref):.6f} maxerr {(got - ref).abs().max():.3e} "
                   f"S pcc {pcc(s, S):.6f}", flush=True)
         tid = ttnn.begin_trace_capture(dev, cq_id=0)
         for _ in range(20):

@@ -4,6 +4,8 @@
     gu, dn = to_bank_layout(dev, w_gu, w_dn, H, I, E)    # interleaved method-C stacks -> bank-local (on the device)
     me = MoEDecodeBL(dev, H, I, E, k, T)
     out = me(x, lg, gu, dn, shared=S)                     # as MoEDecodeExperts.__call__
+    me = MoEDecodeBL(dev, H, I, E, k, T, shared_in=True)  # gu, dn with the shared expert as expert E
+    out = me(x, lg, gu, dn)                               # routed + shared * sigmoid(lg[:, E]), no combine op
 
 gate/up: unit (e, j) = gate and up column tile j of expert e (2 Kt tiles), dealt round robin to the banks; the M cores
 of a bank share its units. down: bank b owns a fixed chunk of output columns for every expert; its M cores split the
@@ -37,13 +39,13 @@ def _bl_tensor(dev, tiles_per_bank):
                                           ttnn.TILE_LAYOUT, dev, mem)
 
 
-def _reorder(dev, src, dst, kind, Kt, N, items):
+def _reorder(dev, src, dst, kind, Kt, N, items, it0=0, e0=0):
     NB = dev.dram_grid_size().x
     g = dev.compute_with_storage_grid_size()
     coords = [(x, y) for y in range(g.y) for x in range(g.x)]
     cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(g.x - 1, g.y - 1))])
     ntile = 2 * Kt if kind == 0 else _cols(NB, N)[2] * Kt
-    rt = [(xy, [src.buffer_address(), dst.buffer_address(), i, len(coords), items])
+    rt = [(xy, [src.buffer_address(), dst.buffer_address(), it0 + i, len(coords), items, e0])
           for i, xy in enumerate(coords)]
     k = ttnn.KernelDescriptor(kernel_source=os.path.join(KDIR, "moe_bl_reorder.cpp"),
                               source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=cores,
@@ -54,15 +56,21 @@ def _reorder(dev, src, dst, kind, Kt, N, items):
     ttnn.generic_op([src, dst], ttnn.ProgramDescriptor(kernels=[k], semaphores=[], cbs=[cb]))
 
 
-def to_bank_layout(dev, w_gu, w_dn, H, I, E):
-    """w_gu [1,1,E*H,2I], w_dn [1,1,E*I,H] bfp4 DRAM interleaved -> bank-local tensors (the sources are left alone)."""
+def to_bank_layout(dev, w_gu, w_dn, H, I, E, shared=None):
+    """w_gu [1,1,E*H,2I], w_dn [1,1,E*I,H] bfp4 DRAM interleaved -> bank-local tensors (the sources are left alone).
+    shared = (s_gu [1,1,H,2I], s_dn [1,1,I,H]): the shared expert (same I), appended as expert E (MoEDecodeBL
+    shared_in: it runs as one more slot of every step, weighted by sigmoid of the shared gate logit)."""
     NB = dev.dram_grid_size().x
     Kg, NJ = H // 32, I // 32
-    gu = _bl_tensor(dev, -(-E * NJ // NB) * 2 * Kg)
+    Et = E + (shared is not None)
+    gu = _bl_tensor(dev, -(-Et * NJ // NB) * 2 * Kg)
     _reorder(dev, w_gu, gu, 0, Kg, NJ, E * NJ)
     Kd, Nd = I // 32, H // 32
-    dn = _bl_tensor(dev, E * _cols(NB, Nd)[2] * Kd)
+    dn = _bl_tensor(dev, Et * _cols(NB, Nd)[2] * Kd)
     _reorder(dev, w_dn, dn, 1, Kd, Nd, E * NB)
+    if shared is not None:
+        _reorder(dev, shared[0], gu, 0, Kg, NJ, Et * NJ, it0=E * NJ, e0=E)
+        _reorder(dev, shared[1], dn, 1, Kd, Nd, Et * NB, it0=E * NB, e0=E)
     return gu, dn
 
 
@@ -82,8 +90,15 @@ def bank_cores(dev, M):
 
 
 class MoEDecodeBL(MoEDecodeExperts):
-    def __init__(self, dev, H, I, E, k, T, M=int(os.environ.get("MOEBL_M", "2")), blk=32, maxf=2):
+    def __init__(self, dev, H, I, E, k, T, M=int(os.environ.get("MOEBL_M", "2")), blk=32, maxf=2, shared_in=False):
         super().__init__(dev, H, I, E, k, T)
+        # shared_in: the shared expert is expert E of the weights and one more slot of every step (gate/up reader:
+        # weight sigmoid(logit column E) per row); needs the top k in the kernel
+        self.shared_in = shared_in
+        assert not shared_in or self.route_in
+        if shared_in:
+            self.Umax += 1
+            self.a_mem = _L1 if self.Umax * 32 * I * 2 <= 2 << 20 else _DRAM
         self.NB = dev.dram_grid_size().x
         self.M, self.blk, self.maxf = M, blk, maxf
         self.G = 1  # down: no partial sums
@@ -135,9 +150,10 @@ class MoEDecodeBL(MoEDecodeExperts):
             ins.insert(3, wts)
         cbs = [self._tcb(0, Kt), self._cb(1, nbuf * self.blk, ttnn.bfloat4_b, WB),
                self._tcb(2, 2), self._cb(3, 2, ttnn.bfloat16, 2048),
-               self._cb(4, 1, ttnn.uint32, 64), self._cb(5, self.E // 32, ttnn.bfloat16, 2048),
+               self._cb(4, 1, ttnn.uint32, 64), self._cb(5, self.E // 32 + self.shared_in, ttnn.bfloat16, 2048),
                self._cb(6, 1, ttnn.bfloat16, 2048), self._cb(7, 1, ttnn.bfloat16, 2048)]
         dfs = self._dfs((("ROUTE_IN", "1" if wts is None else "0"), ("ROLE_NOC", self.role_noc),
+                         ("SHARED_IN", "1" if self.shared_in else "0"),
                          ("MOEBL_NOREAD", os.environ.get("MOEBL_NOREAD", "0"))))
         prog = ttnn.ProgramDescriptor(kernels=[
             self._kernel("moe_bl_gu_reader.cpp", r_ct, rd, ttnn.ReaderConfigDescriptor(), dfs),

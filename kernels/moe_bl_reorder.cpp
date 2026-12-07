@@ -4,7 +4,8 @@
 // KIND 1 (down, src [E*Kt, Nt] tiles): item (e, b) = columns c0(b).. of expert e, column-major (k inner), to bank b at
 //        tile e * WMAX * Kt.
 // CT: 0 KIND, 1 Kt, 2 NJ or Nt, 3 NB, 4 WB (tile bytes), accessor SRC.  RT: 0 src, 1 dst, 2 first item, 3 stride,
-// 4 items.  CB 0: one item's tiles.
+// 4 end item, 5 E0: the source holds experts E0.. (expert e is source expert e - E0; the shared expert, appended as
+// expert E, comes from its own [Kt, ..] source with E0 = E).  CB 0: one item's tiles.
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
@@ -22,6 +23,7 @@ void kernel_main() {
     const auto sS = TensorAccessor(aS, get_arg_val<uint32_t>(0));
     const uint32_t dst = get_arg_val<uint32_t>(1);
     const uint32_t it0 = get_arg_val<uint32_t>(2), stride = get_arg_val<uint32_t>(3), nit = get_arg_val<uint32_t>(4);
+    const uint32_t E0 = get_arg_val<uint32_t>(5);
     using C = moe_bl::Cols<NB, N>;
     Noc noc;
     CircularBuffer cb(0);
@@ -33,7 +35,7 @@ void kernel_main() {
             const uint32_t e = it / N, j = it % N;
             for (uint32_t h = 0; h < 2; ++h) {
                 for (uint32_t k = 0; k < Kt; ++k) {
-                    noc.async_read(sS, cb, WB, {.page_id = (e * Kt + k) * (2 * N) + h * N + j}, {.offset_bytes = n * WB});
+                    noc.async_read(sS, cb, WB, {.page_id = ((e - E0) * Kt + k) * (2 * N) + h * N + j}, {.offset_bytes = n * WB});
                     ++n;
                 }
             }
@@ -43,7 +45,7 @@ void kernel_main() {
             const uint32_t e = it / NB, b = it % NB;
             for (uint32_t c = C::c0(b); c < C::c0(b) + C::w(b); ++c) {
                 for (uint32_t k = 0; k < Kt; ++k) {
-                    noc.async_read(sS, cb, WB, {.page_id = (e * Kt + k) * N + c}, {.offset_bytes = n * WB});
+                    noc.async_read(sS, cb, WB, {.page_id = ((e - E0) * Kt + k) * N + c}, {.offset_bytes = n * WB});
                     ++n;
                 }
             }

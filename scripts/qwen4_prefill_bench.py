@@ -2,7 +2,7 @@
 path, chunks of 2048), tok/s and the host time spent on the n-gram rows.
 
   python scripts/qwen4_prefill_bench.py [N ...]   (default 512 2048 4096 8192)
-Beyond 2,051 tokens the attention is dense (an approximation of the reference's QSA, doc/14)."""
+QSA: the indexer selects the blocks past 2,051 tokens (QWEN4_QSA=0: dense attention, doc/14)."""
 import os as _os, sys as _sys
 _sys.path.insert(0, _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))  # repo root
 import sys

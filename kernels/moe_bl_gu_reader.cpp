@@ -4,6 +4,8 @@
 // The working cores share the top k of the router logits (moe_route_row: rows dealt round robin, results exchanged
 // through CB 7 and semaphore 0) and list the experts; the list goes to the writer (CB 6) and, from the core of role 1,
 // to the ROUTE page for the down kernel.
+// SHARED_IN=1 (ROUTE_IN only): the shared expert is expert E of the weights and always the last slot; its routing
+// weight is sigmoid(logit column E) of each row (CB 5 holds E/32 + 1 tiles).
 // ROUTE_IN=0 (large T): LG is the top-k index tile (uint16) and WTS (accessor and common RT 4) the weight tile (bf16).
 // CT: 0 Kt, 1 NJ (tiles of I), 2 T, 3 KS, 4 E, 5 NB, 6 M, 7 WB, 8 BLK, 9 NBUF, 10 MAXF, 11 TT (x as [TT, 32] tiles:
 // rows < TT of each x tile, faces 0 and 1; 0 = whole tiles), accessors X, LG, ROUTE [, WTS].
@@ -74,8 +76,9 @@ void kernel_main() {
     const uint32_t wt0 = cs.get_write_ptr();
     moe_bl::zero_l1(wt0, 2 * 2048);
 #if ROUTE_IN
-    cl.reserve_back(E / 32);
-    for (uint32_t c = 0; c < E / 32; ++c) {
+    constexpr uint32_t NLT = E / 32 + SHARED_IN;
+    cl.reserve_back(NLT);
+    for (uint32_t c = 0; c < NLT; ++c) {
         noc.async_read(sL, cl, 2048, {.page_id = c}, {.offset_bytes = c * 2048});
     }
     noc.async_read_barrier();
@@ -133,8 +136,20 @@ void kernel_main() {
         }
     }
 #endif
-    uint16_t u[T * KS < E ? T * KS : E];
+    uint16_t u[(T * KS < E ? T * KS : E) + SHARED_IN];
+#if SHARED_IN
+    uint16_t sw[T];
+    uint32_t U = moe_union<T, KS, E>(ix, u);
+    {
+        volatile uint16_t* lgp = reinterpret_cast<volatile uint16_t*>(cl.get_write_ptr()) + (E / 32) * 1024;
+        for (uint32_t r = 0; r < T; ++r) {
+            sw[r] = moe_sigmoid_bf16(lgp[moe_tile_off(r, E % 32)]);
+        }
+        u[U++] = E;
+    }
+#else
     const uint32_t U = moe_union<T, KS, E>(ix, u);
+#endif
     cr.reserve_back(1);
     volatile uint16_t* rp = reinterpret_cast<volatile uint16_t*>(cr.get_write_ptr());
     rp[0] = U;
@@ -175,6 +190,11 @@ void kernel_main() {
                     v = wv[r * KS + i];
                 }
             }
+#if SHARED_IN
+            if (e == E) {
+                v = sw[r];
+            }
+#endif
             v |= v << 16;
             // face 0 / 1 (rows < 16) or 2 / 3: 16 bf16 = 8 words per face row
             const uint32_t f = (r < 16 ? 0 : 256) + (r % 16) * 8;

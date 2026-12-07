@@ -39,14 +39,25 @@ class HCKernels:
             c = ttnn.ComputeConfigDescriptor()
             c.math_fidelity, c.fp32_dest_acc_en, c.math_approx_mode = fid, True, False
             self.ck[dt] = c
+        # constant bf16 tiles read by the kernels (s < 4): 0 ones, 1 identity, 2 + s E_s (row s = 2: x @ E_s = 2 x[:, s]
+        # in every column), 6 + s M_s (1 at [0, s]: y @ M_s = column 0 of y in column s), 10 + s B_s (row s = 1)
+        c = torch.zeros(14, 32, 32)
+        c[0] = 1.0
+        c[1] = torch.eye(32)
+        for s_ in range(4):
+            c[2 + s_, s_] = 2.0
+            c[6 + s_, 0, s_] = 1.0
+            c[10 + s_, s_] = 1.0
+        self.const = ttnn.from_torch(c.view(1, 1, 14 * 32, 32), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+                                     device=dev, memory_config=_DRAM)
         self.mck = ttnn.ComputeConfigDescriptor()
         self.mck.math_fidelity, self.mck.fp32_dest_acc_en, self.mck.math_approx_mode = \
             ttnn.MathFidelity.HiFi4, True, False
 
-    def plan(self, Kt_all, Nt):
+    def plan(self, Kt_all, Nt, max_nn=4):
         """(NN, G): output tiles per core and K groups, the most cores (then the fewest K tiles per core)."""
         best = None
-        for NN in (d for d in range(1, min(Nt, 4) + 1) if Nt % d == 0):
+        for NN in (d for d in range(1, min(Nt, max_nn) + 1) if Nt % d == 0):
             NB = Nt // NN
             G = 1
             while Kt_all % (2 * G) == 0 and NB * 2 * G <= self.nc:
@@ -100,7 +111,67 @@ class HCKernels:
         ttnn.deallocate(P)
         return ACT, (INJ if inj else None)
 
-    def up_mix(self, ACT, WU, HN, NW, HC):
+    def post_down(self, H, W, Ht, O=None, INJ4=None):
+        """kernels/hc_pd_*.cpp: h' = H + O * INJ4[s] (when O is given; else h' = H), and the split-K down projection
+        of the unnormalized h' with the sums of squares. -> (P [1,1,G*32,Nt*32] fp32, SQ [1,1,G*32,32], h' or None)."""
+        Kt_all, Nt = W.shape[-2] // 32, W.shape[-1] // 32
+        NN, G = self.plan(Kt_all, Nt, max_nn=3)  # + the SQ tile: 4 fp32 dst tiles
+        if os.environ.get("HC_PD_G"):  # (experiments)
+            G = int(os.environ["HC_PD_G"])
+        Kt = Kt_all // G
+        assert Ht % Kt == 0, (Ht, Kt)
+        inj = O is not None
+        wdt = W.dtype
+        acc = lambda t: ttnn.TensorAccessorArgs(t).get_compile_time_args()
+        mk = lambda shape, dt: ttnn.allocate_tensor_on_device(ttnn.Shape(shape), dt, ttnn.TILE_LAYOUT, self.dev, _L1)
+        P = mk([1, 1, G * 32, Nt * 32], ttnn.float32)
+        SQ = mk([1, 1, G * 32, 32], ttnn.bfloat16)
+        HN = mk(list(H.shape), ttnn.bfloat16) if inj else None
+        O, INJ4 = (O, INJ4) if inj else (H, H)
+        HW = HN if inj else H
+        bf, f32 = ttnn.bfloat16, ttnn.float32
+        cbs = [self._cb(0, Kt, bf, 2048), self._cb(1, Kt * NN, wdt, _TB[wdt]), self._cb(2, NN, f32, 4096),
+               self._cb(3, Kt, bf, 2048), self._cb(4, 1, bf, 2048), self._cb(5, 1, bf, 2048),
+               self._cb(6, Kt, bf, 2048), self._cb(7, Kt, bf, 2048), self._cb(8, 1, bf, 2048),
+               self._cb(9, Kt, bf, 2048)]
+        ins = [H, W, O, INJ4, self.const]
+        prog = ttnn.ProgramDescriptor(kernels=[
+            self._k("hc_pd_reader.cpp", [Kt, Nt, NN, G, _TB[wdt], int(inj), Ht] + sum((acc(t) for t in ins), []),
+                    [t.buffer_address() for t in ins], ttnn.ReaderConfigDescriptor()),
+            self._k("hc_pd_writer.cpp", [Nt, NN, G, Kt, int(inj)] + acc(P) + acc(SQ) + acc(HW),
+                    [P.buffer_address(), SQ.buffer_address(), HW.buffer_address()], ttnn.WriterConfigDescriptor()),
+            self._k("hc_pd_compute.cpp", [Kt, Nt, NN, G, int(inj)], [], self.mck)], cbs=cbs)
+        ttnn.generic_op(ins + [P, SQ] + ([HN] if inj else []), prog)
+        return P, SQ, HN
+
+    def mid2(self, P, SQ, NA, inj, HC, H, eps):
+        """kernels/hc_mid2_*.cpp: the 1/rms of every (stream, token), the normalized down projection, silu / the
+        injection weights. -> (ACT [1,1,32,NA*32], INJ4 [1,1,HC*32,32] or None, RINV [1,1,HC*32,32] fp32)."""
+        G, Nt = P.shape[-2] // 32, P.shape[-1] // 32
+        assert Nt == NA + int(inj) and G % HC == 0 and HC == 4
+        acc = lambda t: ttnn.TensorAccessorArgs(t).get_compile_time_args()
+        mk = lambda shape, dt: ttnn.allocate_tensor_on_device(ttnn.Shape(shape), dt, ttnn.TILE_LAYOUT, self.dev, _L1)
+        ACT = mk([1, 1, 32, NA * 32], ttnn.bfloat16)
+        INJ4 = mk([1, 1, HC * 32, 32], ttnn.bfloat16) if inj else None
+        RINV = mk([1, 1, HC * 32, 32], ttnn.float32)
+        bits = lambda x: int(torch.tensor([x], dtype=torch.float32).view(torch.int32).item()) & 0xFFFFFFFF
+        bf, f32 = ttnn.bfloat16, ttnn.float32
+        cbs = [self._cb(0, G, f32, 4096), self._cb(1, G, bf, 2048), self._cb(2, HC, f32, 4096),
+               self._cb(3, HC, bf, 2048), self._cb(4, 1, f32, 4096), self._cb(5, HC, bf, 2048),
+               self._cb(6, HC, f32, 4096), self._cb(7, 13, bf, 2048), self._cb(8, 1, f32, 4096)]
+        I = INJ4 if inj else ACT
+        prog = ttnn.ProgramDescriptor(kernels=[
+            self._k("hc_mid2_reader.cpp", [Nt, G, NA, int(inj), HC] + acc(P) + acc(SQ) + acc(self.const),
+                    [P.buffer_address(), SQ.buffer_address(), self.const.buffer_address()],
+                    ttnn.ReaderConfigDescriptor()),
+            self._k("hc_mid2_writer.cpp", [Nt, NA, int(inj), HC] + acc(ACT) + acc(I) + acc(RINV),
+                    [ACT.buffer_address(), I.buffer_address(), RINV.buffer_address()], ttnn.WriterConfigDescriptor()),
+            self._k("hc_mid2_compute.cpp", [Nt, G, NA, int(inj), HC, bits(1.0 / H), bits(eps)], [], self.mck)],
+            cbs=cbs)
+        ttnn.generic_op([P, SQ, ACT, RINV] + ([INJ4] if inj else []), prog)
+        return ACT, INJ4, RINV
+
+    def up_mix(self, ACT, WU, HN, NW, HC, RINV=None):
         """a [1,1,32,H] = sum_s sigmoid(ACT @ WU[:, stream s]) * HN_s * NW_s (kernels/hc_up_*.cpp): the up projection,
         sigmoid, the product with the normalized streams and the mean over the streams in one op. WU [Kt*32, HC*H]
         (column tile s*Ht + j), HN / NW stacked [HC*32, H] (NW = (1 + w) / HC)."""
@@ -110,16 +181,17 @@ class HCKernels:
         acc = lambda t: ttnn.TensorAccessorArgs(t).get_compile_time_args()
         A = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, 32, Ht * 32]), ttnn.bfloat16, ttnn.TILE_LAYOUT,
                                            self.dev, _L1)
+        rn = RINV is not None
         cbs = [self._cb(0, Kt, ttnn.bfloat16, 2048), self._cb(1, Kt * HC, wdt, _TB[wdt]),
                self._cb(2, HC, ttnn.bfloat16, 2048), self._cb(3, HC, ttnn.bfloat16, 2048),
-               self._cb(4, 1, ttnn.bfloat16, 2048)]
-        ins = [ACT, WU, HN, NW]
+               self._cb(4, 1, ttnn.bfloat16, 2048)] + ([self._cb(5, HC, ttnn.float32, 4096)] if rn else [])
+        ins = [ACT, WU, HN, NW, RINV if rn else NW]
         prog = ttnn.ProgramDescriptor(kernels=[
-            self._k("hc_up_reader.cpp", [Kt, Ht, HC, _TB[wdt]] + sum((acc(t) for t in ins), []),
+            self._k("hc_up_reader.cpp", [Kt, Ht, HC, _TB[wdt], int(rn)] + sum((acc(t) for t in ins), []),
                     [t.buffer_address() for t in ins], ttnn.ReaderConfigDescriptor()),
             self._k("hc_up_writer.cpp", [Ht] + acc(A), [A.buffer_address()], ttnn.WriterConfigDescriptor()),
-            self._k("hc_up_compute.cpp", [Kt, Ht, HC], [], self.mck)], cbs=cbs)
-        ttnn.generic_op(ins + [A], prog)
+            self._k("hc_up_compute.cpp", [Kt, Ht, HC, int(rn)], [], self.mck)], cbs=cbs)
+        ttnn.generic_op(ins[:4] + ([RINV] if rn else []) + [A], prog)
         return A
 
 
@@ -156,7 +228,8 @@ class HCCtx:
             M[0, 0, s * 32:(s + 1) * 32, s] = 1.0
         self.mask = bf(M)
         self.mask2 = bf(2 * M)  # the injection weights are 2 sigmoid(.)
-        self.ones = bf(torch.ones(1, 1, 32, H))  # [R,32] @ ones: the row's sum of its 32 columns, over H columns
+        self.ones = bf(torch.ones(1, 1, 32, H))
+        self.ones32 = bf(torch.full((1, 1, 32, H), 1.0 / 32))  # [R,32] @ ones32: the mean of the row's 32 columns  # [R,32] @ ones: the row's sum of its 32 columns, over H columns
         r0 = torch.zeros(1, 1, 32, H)
         r0[0, 0, 0] = 1.0
         self.row0 = bf(r0)  # [R,32] @ row0: column 0 over H columns
@@ -234,6 +307,33 @@ class GatedResidual:
             ttnn.deallocate(inj_s)
         return a, inj
 
+    def fused(self, h, pend=None):
+        """Three ops (kernels/hc_pd, hc_mid2, hc_up; doc/14 step 4): the previous block's injection pend = (o, INJ4)
+        applied on the way in, the norm folded in after the down projection.
+        h [1,1,R,H] L1 -> (a [1,1,32,H] L1, INJ4 [1,1,R,32] or None, h' = h + o INJ4 (a new tensor) or h)."""
+        cx, Rk, HC = self.cx, self.Rk, self.cx.HC
+        o, inj4 = pend if pend is not None else (None, None)
+        P, SQ, hn = cx.kern.post_down(h, self.wd, cx.H // 32, o, inj4)
+        h2 = hn if hn is not None else h
+        act, inj4n, rinv = cx.kern.mid2(P, SQ, Rk // 32, self.combine, HC, cx.H, cx.eps)
+        ttnn.deallocate(P)
+        ttnn.deallocate(SQ)
+        a = cx.kern.up_mix(act, self.wu, h2, self.nw, HC, rinv)
+        ttnn.deallocate(act)
+        ttnn.deallocate(rinv)
+        return a, inj4n, h2
+
+    @staticmethod
+    def apply(cx, h, pend):
+        """h + o INJ4[s] with ttnn ops (where a fused gated residual does not follow: PLE, debugging)."""
+        if pend is None:
+            return h
+        o, inj4 = pend
+        inj = cx.mm(inj4, cx.ones32)  # [R, H]: every column of row block s = the stream's weight (columns equal)
+        out = GatedResidual.inject(cx, h, o, inj)
+        ttnn.deallocate(inj)
+        return out
+
     @staticmethod
     def inject(cx, h, o, inj):
         """h + o inj_s for every stream s: o [1,1,32,H] L1, inj [1,1,R,H] from __call__."""
@@ -299,8 +399,11 @@ class PLE:
 
     def set_hist(self, T, a_prev):
         t = self.modes[T]["hist"]
-        ttnn.copy_host_to_device_tensor(
-            ttnn.from_torch(self.hist_matrix(a_prev, self.cx.HC), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT), t)
+        c = self.__dict__.setdefault("_hist_host", {})
+        if a_prev not in c:
+            c[a_prev] = ttnn.from_torch(self.hist_matrix(a_prev, self.cx.HC).to(torch.bfloat16), dtype=ttnn.bfloat16,
+                                        layout=ttnn.TILE_LAYOUT)
+        ttnn.copy_host_to_device_tensor(c[a_prev], t)
 
     def reset(self):
         for t in (self.Hc, self.Bp):

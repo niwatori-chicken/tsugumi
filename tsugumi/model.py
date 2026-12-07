@@ -473,6 +473,30 @@ class Qwen35Engine:
             return (s, s + j // gw, s + j % gw)
         return pos + delta
 
+    def _rope_bf(self, pos):
+        """_rope_rows(pos) as bf16 (memoized: the decode steps and MTP passes revisit nearby positions)."""
+        c = self.__dict__.setdefault("_rope_memo", {})
+        key = self.rope_pos(pos)  # (the M-RoPE position of an image prompt is not pos)
+        r = c.get(key)
+        if r is None:
+            if len(c) > 8192:
+                c.clear()
+            cs, sn = self._rope_rows(pos)
+            r = c[key] = (cs.to(torch.bfloat16), sn.to(torch.bfloat16))
+        return r
+
+    def _host_tensor(self, key, make):
+        """A host ttnn tensor (bf16 TILE unless make returns a ttnn tensor) cached by key: inputs that take a few
+        values (the selection matrices of a_prev) are converted once (ttnn.from_torch of an fp32 source costs ~45 us)."""
+        c = self.__dict__.setdefault("_host_memo", {})
+        t = c.get(key)
+        if t is None:
+            t = make()
+            if isinstance(t, torch.Tensor):
+                t = ttnn.from_torch(t.to(torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+            c[key] = t
+        return t
+
     def _rope_rows(self, pos):
         pos = self.rope_pos(pos)
         if isinstance(pos, tuple):
@@ -655,8 +679,8 @@ class Qwen35Engine:
         ttnn.copy_host_to_device_tensor(
             ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, memory_config=self.resid_mem), self.x_in)
         self._set_positions(pos)
-        h = lambda t, dt=ttnn.bfloat16, lay=ttnn.TILE_LAYOUT: ttnn.from_torch(t, dtype=dt, layout=lay)
-        ttnn.copy_host_to_device_tensor(h(SpecShared.hist_matrix(a_prev)), sh.m_hist)
+        ttnn.copy_host_to_device_tensor(self._host_tensor(("m_hist", a_prev), lambda: SpecShared.hist_matrix(a_prev)),
+                                        sh.m_hist)
         from .gdn_kernel import GDNFusedKernel
 
         # slot holding the state after the last committed row of the previous step
@@ -672,7 +696,7 @@ class Qwen35Engine:
         for i in range(T if self._kv_rowwise else 1):
             ttnn.copy_host_to_device_tensor(h(torch.tensor([pos + i], dtype=torch.int32), ttnn.int32,
                                               ttnn.ROW_MAJOR_LAYOUT), sh.cur_pos_rows[i])
-        cs = [self._rope_rows(pos + i) for i in range(T)]
+        cs = [self._rope_bf(pos + i) for i in range(T)]
         ttnn.copy_host_to_device_tensor(h(torch.cat([c for c, _ in cs], dim=1)), sh.cos)
         ttnn.copy_host_to_device_tensor(h(torch.cat([s_ for _, s_ in cs], dim=1)), sh.sin)
 
@@ -700,26 +724,51 @@ class Qwen35Engine:
         hidden = ttnn.to_memory_config(h, ttnn.DRAM_MEMORY_CONFIG)  # final normed hidden (MTP input)
         if getattr(self, "hid_src", None) is not None:
             ttnn.copy(hidden, self.hid_src)
-        outs = []
-        for lo, hi, lin in self.lm_chunks:
-            o = lin(h, out_mem=_L1)
-            o1 = ttnn.slice(o, (0, 0, 0, 0), (1, 1, 32, hi - lo), memory_config=ttnn.DRAM_MEMORY_CONFIG)
-            ttnn.deallocate(o)
-            outs.append(o1)
+        outs = self._lm_head_rows(h, raw=True)
         ttnn.deallocate(h)
-        logits, tk = self._logits_topk(outs)
+        logits, tk = self._logits_topk(outs, rows=self.T)
         return logits, tk, hidden
 
-    def _lm_head_rows(self, h, chunks=None):
+    def _lm_head_rows(self, h, chunks=None, raw=False):
+        """lm_head chunks of h -> their outputs sliced to the chunk widths (DRAM), or (raw) the L1 matmul outputs."""
         outs = []
         for lo, hi, lin in (chunks or self.lm_chunks):
             o = lin(h, out_mem=_L1)
-            o1 = ttnn.slice(o, (0, 0, 0, 0), (1, 1, 32, hi - lo), memory_config=ttnn.DRAM_MEMORY_CONFIG)
-            ttnn.deallocate(o)
-            outs.append(o1)
+            outs.append(o if raw else self._slice_chunk(o, hi - lo))
         return outs
 
-    def _logits_topk(self, outs):
+    @staticmethod
+    def _slice_chunk(o, w):
+        o1 = ttnn.slice(o, (0, 0, 0, 0), (1, 1, 32, w), memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        ttnn.deallocate(o)
+        return o1
+
+    def _lm_pack(self, outs, T):
+        """The T valid rows of the lm_head chunks (L1 interleaved, unsliced) packed by kernels/lm_pack.cpp: each chunk
+        split in S column parts, virtual chunk v -> rows v*T.. of [1,1,RT*32,W/S] DRAM. None when it does not apply."""
+        import os as _os
+        C, W = len(outs), self._chunk_w
+        S = int(env("LM_PACK_S", "2"))
+        if T > 16 or 16 % T or W % (32 * S) or S * C * T > 4 * 32 or env("LM_PACK", "1") != "1":
+            return None
+        WT, RT = W // 32 // S, -(-S * C * T // 32)
+        g = self.dev.compute_with_storage_grid_size()
+        cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(g.x - 1, g.y - 1))])
+        Y = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, RT * 32, WT * 32]), ttnn.bfloat16, ttnn.TILE_LAYOUT,
+                                           self.dev, ttnn.DRAM_MEMORY_CONFIG)
+        acc = lambda t: ttnn.TensorAccessorArgs(t).get_compile_time_args()
+        k = ttnn.KernelDescriptor(
+            kernel_source=_os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "..", "kernels", "lm_pack.cpp"),
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=cores,
+            compile_time_args=[T, S, C, WT, RT, g.x * g.y] + acc(outs[0]) + acc(Y),
+            common_runtime_args=[Y.buffer_address()] + [o.buffer_address() for o in outs],
+            defines=[("GRID_X", str(g.x))], config=ttnn.ReaderConfigDescriptor())
+        cb = ttnn.CBDescriptor(total_size=2 * 2048, core_ranges=cores, format_descriptors=[
+            ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.bfloat16, page_size=2048)])
+        ttnn.generic_op(list(outs) + [Y], ttnn.ProgramDescriptor(kernels=[k], semaphores=[], cbs=[cb]))
+        return Y, ("pack", T, S, C, WT * 32)
+
+    def _logits_topk(self, outs, rows=None):
         """Main-model rows -> (logits, (values, indices)) of the TOPK largest logits per row (all 32 rows). Greedy
         takes the maximum; sampling works on the top-k on the host.
         Default: two stages. The lm_head chunks (equal widths) are stacked on dim 1 and the top-k runs per chunk
@@ -727,6 +776,17 @@ class Qwen35Engine:
         chunks' TOPK candidates. `logits` is then the stacked [1, chunks, 32, V/chunks] tensor. With
         TSUGUMI_FULL_LOGITS=1 (evaluation scripts that read the logits): one top-k over the concatenated logits."""
         D = ttnn.DRAM_MEMORY_CONFIG
+        if rows is not None and not self.full_logits and len(outs) > 1:
+            # T-row step: outs are the unsliced L1 chunk outputs (_lm_head_rows(.., raw=True)); top-k over the packed
+            # valid rows (lm_pack), topk_to_host merges the virtual chunks
+            pk = self._lm_pack(outs, rows)
+            if pk is not None:
+                Y, meta = pk
+                for o in outs:
+                    ttnn.deallocate(o)
+                v, i = ttnn.topk(Y, TOPK, dim=-1, largest=True, sorted=True, memory_config=D)
+                return Y, (v, i, meta)
+            outs = [self._slice_chunk(o, hi - lo) for o, (lo, hi, _) in zip(outs, self.lm_chunks)]
         widths = {o.shape[-1] for o in outs}
         if self.full_logits or len(outs) == 1 or len(widths) != 1:
             logits = self._concat_chunks(outs)
@@ -739,6 +799,17 @@ class Qwen35Engine:
         return st, (v, i)
 
     def topk_to_host(self, tk, rows):
+        if len(tk) == 3:  # packed (_lm_pack): row t of virtual chunk q = c*S + h at row q*T + t, ids from c*W + h*Wh
+            v, i, (_, T, S, C, Wh) = tk
+            Q = S * C
+            vv = ttnn.to_torch(v).float().reshape(-1, TOPK)[:Q * T].reshape(Q, T, TOPK)[:, :rows]
+            ii = ttnn.to_torch(i).long().reshape(-1, TOPK)[:Q * T].reshape(Q, T, TOPK)[:, :rows]
+            q = torch.arange(Q).view(Q, 1, 1)
+            ii = ii + (q // S) * self._chunk_w + (q % S) * Wh
+            vv = vv.permute(1, 0, 2).reshape(rows, Q * TOPK)
+            ii = ii.permute(1, 0, 2).reshape(rows, Q * TOPK)
+            fv, fj = torch.topk(vv, TOPK, dim=-1)
+            return fv, torch.gather(ii, 1, fj)
         v, i = tk
         C = v.shape[1]
         if C == 1:

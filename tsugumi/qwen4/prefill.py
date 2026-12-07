@@ -19,6 +19,7 @@ import torch
 import ttnn
 
 from ..prefill import DRAM, LargePrefill, _dbg
+from .qsa_attn import Qwen4Attn
 
 
 class Qwen4LargePrefill(LargePrefill):
@@ -312,12 +313,66 @@ class Qwen4LargePrefill(LargePrefill):
         ttnn.deallocate(h)
         ttnn.deallocate(inj)
         q, k, v, gate = self._qkv_heads(mtp.attn, a, T, cos, sin)
+        self._indexer(mtp.attn, a, T, pos, self.eng.pager.pt1, select=False)
         ttnn.deallocate(a)
         ttnn.deallocate(q)
         ttnn.deallocate(gate)
         self._fill_kv(mtp.attn, k, v, pt_chunk)
         ttnn.deallocate(k)
         ttnn.deallocate(v)
+
+    # ---- attention on the row-major FP8 KV cache (tsugumi/qwen4/qsa_attn.py; the shared path for bf16 tiles) ----
+    def _qkv_heads(self, A, h, T, cos, sin):
+        if not isinstance(A, Qwen4Attn):
+            return super()._qkv_heads(A, h, T, cos, sin)
+        NH, NKV, HD = A.NH, A.NKV, A.HD
+        y = self._mm(h, A.wqkvg, n=False)
+        qkv = ttnn.slice(y, (0, 0, 0, 0), (1, 1, T, (NH + 2 * NKV) * HD), memory_config=DRAM)
+        gate = ttnn.slice(y, (0, 0, 0, (NH + 2 * NKV) * HD), (1, 1, T, (2 * NH + 2 * NKV) * HD), memory_config=DRAM)
+        ttnn.deallocate(y)
+        q, k, v = ttnn.experimental.nlp_create_qkv_heads(qkv, num_heads=NH, num_kv_heads=NKV, transpose_k_heads=False,
+                                                         memory_config=DRAM)
+        ttnn.deallocate(qkv)
+        # q pre-scaled by 1/sqrt(HD) (q_norm_s), as the attention kernel expects
+        q = self._rope(A, ttnn.rms_norm(q, weight=A.q_norm_s, epsilon=1e-6, memory_config=DRAM,
+                                        compute_kernel_config=self.norm_ck), cos, sin)
+        k = self._rope(A, ttnn.rms_norm(k, weight=A.k_norm, epsilon=1e-6, memory_config=DRAM,
+                                        compute_kernel_config=self.norm_ck), cos, sin)
+        return q, k, v, gate
+
+    def _indexer(self, A, h, T, pos, pt, select):
+        """The QSA indexer's caches for the chunk (and its block ids when a row of the chunk sees more than 512
+        blocks, i.e. past position 2050; else None: dense attention is exact)."""
+        if not isinstance(A, Qwen4Attn) or A.idx is None:
+            return None
+        e = self.eng
+        sel = select and pos + T - 1 > 2050
+        return A.idx.prefill(h, T, pos, self.start_t, pt, e._rope_rows, lambda x, w: self._mm(x, w, n=False),
+                             select=sel)
+
+    def _fill_kv(self, A, k, v, pt_chunk):
+        if not isinstance(A, Qwen4Attn):
+            return super()._fill_kv(A, k, v, pt_chunk)
+        A.fill_prefill(k, v, self.start_t, self.eng.pager.pt1)
+
+    def _attn(self, A, h, T, pos, cos, sin, pt_chunk, pt_full, sdpa_cfg):
+        if not isinstance(A, Qwen4Attn):
+            return super()._attn(A, h, T, pos, cos, sin, pt_chunk, pt_full, sdpa_cfg)
+        q, k, v, gate = self._qkv_heads(A, h, T, cos, sin)
+        A.fill_prefill(k, v, self.start_t, pt_full)
+        ttnn.deallocate(k)
+        ttnn.deallocate(v)
+        idx = self._indexer(A, h, T, pos, pt_full, select=True)
+        o = A.attn_prefill(q, self.start_t, pt_full, pos, idx=idx)  # [1, NH, T, HD]
+        ttnn.deallocate(q)
+        if idx is not None:
+            ttnn.deallocate(idx)
+        o = ttnn.experimental.nlp_concat_heads(o, memory_config=DRAM)  # [1,1,T,NH*HD]
+        o = ttnn.multiply(o, ttnn.sigmoid(gate, memory_config=DRAM), memory_config=DRAM)
+        ttnn.deallocate(gate)
+        out = self._mm(o, A.wo, n=self.eng.H)
+        ttnn.deallocate(o)
+        return out
 
     def _last_rows(self, h4, T, rows_at):
         """Stacked [1,1,HC*32,H]: row s*32 + at = h4[s, r] for (r, at) in rows_at."""

@@ -46,7 +46,7 @@ class GDNDecode:
         self.scale = self.Dk**-0.5
         # output gate of the gated RMSNorm: silu (Qwen3.5/3.6), sigmoid for Qwen4 (output_gate_type). Only the fused
         # T-row kernel implements sigmoid; the other paths assert silu.
-        self.gate = cfg.get("output_gate_type") or "silu"
+        self.gate = {"swish": "silu"}.get(cfg.get("output_gate_type"), cfg.get("output_gate_type")) or "silu"
         H = cfg.get("hidden_size", 5120)
         cp = (lambda s: f"{cache_prefix}.{s}") if cache_prefix else (lambda s: None)
         nin = self.qkv_dim + self.vd + 2 * self.Nv
