@@ -126,10 +126,14 @@ class Qwen4LargePrefill(LargePrefill):
         d4 = self._mmx(h2, w["wd4"], dtype=ttnn.float32)  # [1,HC,T,Rk(+32)]
         act, injn = k.gmid(d4, R, gr.Rk // 32, gr.combine, HC)
         ttnn.deallocate(d4)
-        m = self._mmx(act, gr.wu)  # [1,1,T,HC*H]
-        ttnn.deallocate(act)
-        a = k.mix(m, h2, gr.nw, HC, R)
-        ttnn.deallocate(m)
+        if env("QWEN4_PF_UPMIX", "1") == "1":  # up projection fused into the mixing (M not written, doc/14)
+            a = k.upmix(act, gr.wu, h2, gr.nw, HC, R)
+            ttnn.deallocate(act)
+        else:
+            m = self._mmx(act, gr.wu)  # [1,1,T,HC*H]
+            ttnn.deallocate(act)
+            a = k.mix(m, h2, gr.nw, HC, R)
+            ttnn.deallocate(m)
         ttnn.deallocate(R)
         return a, injn, h2
 

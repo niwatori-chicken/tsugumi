@@ -219,6 +219,43 @@ class HCKernels:
         ttnn.generic_op(ins + [A], prog)
         return A
 
+    def upmix(self, ACT, WU, HN, NW, HC, R, JB=None):
+        """Large-T prefill: A [1,1,T,H] = sum_s sigmoid((ACT @ WU)[:, stream s]) * HN_s * NW_s * R_s
+        (kernels/hc_upmix_*.cpp): the up projection fused into mix (M is not written). ACT [1,1,T,Kt*32], WU
+        [Kt*32, HC*H] (column tile s*Ht + j), HN [1,HC,T,H] unnormalized (hc_pre), NW [1,1,HC*32,H], R [1,HC,T,32]."""
+        T, Ht, Kt = HN.shape[-2], HN.shape[-1] // 32, ACT.shape[-1] // 32
+        TT = T // 32
+        JB = JB or int(os.environ.get("HC_UPMIX_JB", "2"))  # 2: 1.12 ms a GR, 4: 1.18, 8: 1.27, 1: 1.30
+        assert Ht % JB == 0 and WU.shape[-1] == HC * Ht * 32 and T % 32 == 0
+        nc = min(self.nc, (Ht // JB) * TT)
+        wdt = WU.dtype
+        acc = lambda t: ttnn.TensorAccessorArgs(t).get_compile_time_args()
+        A = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, T, Ht * 32]), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.dev,
+                                           _DRAM)
+        cbs = [self._cb(0, 2 * Kt, ttnn.bfloat16, 2048), self._cb(1, JB * Kt * HC, wdt, _TB[wdt]),
+               self._cb(2, 2 * JB * HC, ttnn.bfloat16, 2048), self._cb(3, 2, ttnn.bfloat16, 2048),
+               self._cb(4, JB * HC, NW.dtype, _TB[NW.dtype]), self._cb(5, 2 * HC, R.dtype, _TB[R.dtype])]
+        ins = [ACT, WU, HN, NW, R]
+        prog = ttnn.ProgramDescriptor(kernels=[
+            self._k("hc_upmix_reader.cpp", [Ht, TT, HC, nc, Kt, JB, _TB[wdt]] + sum((acc(t) for t in ins), []),
+                    [t.buffer_address() for t in ins], ttnn.ReaderConfigDescriptor()),
+            self._k("hc_upmix_writer.cpp", [Ht, TT, nc, JB] + acc(A), [A.buffer_address()],
+                    ttnn.WriterConfigDescriptor()),
+            self._k("hc_upmix_compute.cpp", [Ht, TT, HC, nc, Kt, JB], [], self._upmix_ck())], cbs=cbs)
+        if os.environ.get("UPMIX_DBG", "0") != "0":
+            for kd in prog.kernels:
+                kd.defines = list(kd.defines) + [("UPMIX_DBG", os.environ["UPMIX_DBG"])]
+        ttnn.generic_op(ins + [A], prog)
+        return A
+
+    def _upmix_ck(self):
+        fid = os.environ.get("HC_UPMIX_FID", "HiFi4")
+        if fid == "HiFi4":
+            return self.mck
+        c = ttnn.ComputeConfigDescriptor()
+        c.math_fidelity, c.fp32_dest_acc_en, c.math_approx_mode = getattr(ttnn.MathFidelity, fid), True, False
+        return c
+
     def pre(self, H4, O, INJ, eps, B=8):
         """Large-T prefill, before a gated residual (kernels/hc_pre_*.cpp): H' = H4 + INJ_s * O (O None: H' = H4,
         no injection) and R = 1/rms of every (stream, token) row of H'. H4 [1,HC,T,H], O [1,1,T,H], INJ [1,HC,T,32]
