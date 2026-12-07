@@ -14,6 +14,8 @@ import math
 import os
 import time
 
+import weakref
+
 import torch
 import ttnn
 
@@ -29,6 +31,14 @@ def _dbg(dev, msg):
         ttnn.synchronize_device(dev)
         print(f"[prefill-debug] {msg}", flush=True)
 
+
+
+class DevSnap:
+    """A snapshot in LargePrefill's device slot; host is set when it is moved out (see save_state)."""
+    __slots__ = ("host", "__weakref__")
+
+    def __init__(self):
+        self.host = None
 
 class LargePrefill:
     """Create before eng.capture_all(): its constant tensors must not be allocated after a trace capture
@@ -414,17 +424,68 @@ class LargePrefill:
         e.reset_spec()  # a prompt spanning two chunks (the previous chunk's last rows feed the next chunk's MTP)
         self.run([0] * (self.t_max + self.t_min), start=0, with_mtp=mtp)
         e.reset_spec()
+        self._warmup_more(mtp)
+        # the device snapshot slot: allocated here, before the engine's trace capture (a buffer allocated after it
+        # can be overwritten by a trace replay)
+        self._slot, self._slot_owner = None, None
+        if env("SNAPSHOT_DEVICE", "1") == "1":
+            self._enter()
+            self._slot = [ttnn.clone(t, memory_config=DRAM) for t in self._hand_tensors()]
+            self._exit()
+
+    def _warmup_more(self, mtp):
+        """Subclasses: more chunks to run before the trace capture."""
 
     # ---------------- snapshots (conversation reuse) ----------------
-    def save_state(self):
-        """Host copy of the GDN recurrent states and conv histories at the current position. The KV cache is not
-        copied: positions before this point stay valid as long as the same conversation continues."""
+    # The state at the hand-off as a list of device tensors (GDN state and conv carry per layer; subclasses add
+    # theirs), and its host form (the dict restore_state takes)
+    def _hand_tensors(self):
+        return [t for i in sorted(self.state) for t in (self.state[i], self.carry[i])]
+
+    def _set_hand(self, ts):
+        ks = sorted(self.state) if self.state else self._gdn_ids()
+        self.state = {i: ts[2 * j] for j, i in enumerate(ks)}
+        self.carry = {i: ts[2 * j + 1] for j, i in enumerate(ks)}
+
+    def _gdn_ids(self):
+        return [i for i, L in enumerate(self.eng.layers) if L["type"] == "linear_attention"]
+
+    def _host_from(self, ts):
+        return {i: (ttnn.to_torch(ts[2 * j]), ttnn.to_torch(ts[2 * j + 1])) for j, i in enumerate(self._gdn_ids())}
+
+    def save_state(self, device=False):
+        """Copy of the GDN recurrent states and conv histories at the current position. The KV cache is not
+        copied: positions before this point stay valid as long as the same conversation continues.
+        device=True: into the device slot (a DevSnap; ~1 ms instead of ~40 ms to the host). One slot: a live
+        DevSnap that is still there is moved to the host first (another conversation's snapshot)."""
         self._enter()
-        snap = {i: (ttnn.to_torch(self.state[i]), ttnn.to_torch(self.carry[i])) for i in self.state}
+        if device and getattr(self, "_slot", None) is not None:
+            old = self._slot_owner() if self._slot_owner is not None else None
+            if old is not None and old.host is None:
+                old.host = self._host_from(self._slot)
+            for s, d in zip(self._hand_tensors(), self._slot):
+                ttnn.copy(s, d)
+            snap = DevSnap()
+            self._slot_owner = weakref.ref(snap)
+        else:
+            snap = self._host_from(self._hand_tensors())
         self._exit()  # also leaves the T-row state in canonical form (slot 0, Hc rows 0..2, a_prev = 0)
         return snap
 
+    def _restore_dev(self, snap):
+        """restore_state of a DevSnap still in the slot (returns None); else the host dict to restore."""
+        if not isinstance(snap, DevSnap):
+            return snap
+        if snap.host is not None:
+            return snap.host
+        self._set_hand([ttnn.clone(t, memory_config=DRAM) for t in self._slot])
+        self._exit()
+        return None
+
     def restore_state(self, snap):
+        snap = self._restore_dev(snap)
+        if snap is None:
+            return
         up = lambda t, dt: ttnn.from_torch(t, dtype=dt, layout=ttnn.TILE_LAYOUT, device=self.dev, memory_config=DRAM)
         self.state = {i: up(st, ttnn.float32) for i, (st, _) in snap.items()}
         self.carry = {i: up(c, ttnn.bfloat16) for i, (_, c) in snap.items()}

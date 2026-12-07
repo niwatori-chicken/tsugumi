@@ -597,9 +597,9 @@ class PLE:
         ttnn.copy_host_to_device_tensor(c[a_prev], t)
 
     def reset(self):
+        from ..gdn import zero_
         for t in (self.Hc, self.Bp):
-            ttnn.copy_host_to_device_tensor(
-                ttnn.from_torch(torch.zeros(tuple(t.shape)), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT), t)
+            zero_(t)
 
     def __call__(self, h, e, T, sel_ck):
         cx = self.cx

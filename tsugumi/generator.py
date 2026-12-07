@@ -211,7 +211,8 @@ class Generator:
             finally:
                 eng.sampler = smp
             t1 = time.perf_counter()
-            self.snap = (list(ids[:k]), eng.large.save_state())
+            self.snap = None  # frees the previous one (if it is in the device slot, it need not go to the host)
+            self.snap = (list(ids[:k]), eng.large.save_state(device=True))
             t_snap = time.perf_counter() - t1
             nxt, pos, draft = eng.prefill(ids[k:], start=k, with_mtp=True)
         else:

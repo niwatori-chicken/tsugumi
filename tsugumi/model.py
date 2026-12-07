@@ -10,7 +10,7 @@ from safetensors import safe_open
 
 from .attn import AttnDecode
 from .env import env
-from .gdn import GDNDecode, GDNWeights
+from .gdn import GDNDecode, GDNWeights, zero_
 from .moe import make_mlp
 from .ops import DecodeLinear, _in0_grid, cache_path, has_cache
 
@@ -677,8 +677,7 @@ class Qwen35Engine:
                 if L["type"] == "linear_attention":
                     m = L["mix"]
                     for t in (m.Hc, m.Bp):
-                        ttnn.copy_host_to_device_tensor(
-                            ttnn.from_torch(torch.zeros(tuple(t.shape)), dtype=t.dtype, layout=ttnn.TILE_LAYOUT), t)
+                        zero_(t)
             self.state_io.zero_slot0()
         else:
             for L in self.layers:
@@ -909,8 +908,9 @@ class Qwen35Engine:
         self.use_T(self.T_dec)
         self.reset_spec()
 
-    def run_spec(self, tokens, pos, a_prev):
-        """Process up to T tokens at positions pos.. ; returns argmax per row (list of T ints)."""
+    def run_spec(self, tokens, pos, a_prev, host=True):
+        """Process up to T tokens at positions pos.. ; returns argmax per row (list of T ints). host=False: no
+        top-k read back (prefill chunks before the last; returns None, the device is not waited for)."""
         self.set_inputs_spec(tokens, pos, a_prev)
         if self.spec_trace is not None:
             ttnn.execute_trace(self.dev, self.spec_trace, cq_id=0, blocking=False)
@@ -919,6 +919,8 @@ class Qwen35Engine:
             out = self.forward_spec()
         self.last_spec = out
         self._last_snap_all = (self.T != self.T_pre)
+        if not host:
+            return None
         self.last_topk = self.topk_to_host(out[1], self.T)
         v, i = self.last_topk
         return [self._greedy(v[r], i[r]) for r in range(self.T)]
@@ -937,10 +939,15 @@ class Qwen35Engine:
             mis = (start + pos) % self.T_pre if (self.T_pre and self._chunked_prefill) else 0
             if T == self.T_pre and mis:  # chunked SDPA needs chunk starts aligned to T_pre
                 T = self.T_dec
+            # rows outside the T_pre chunks: the verify mode when more than T_dec are left (a step of 8 rows costs
+            # about what one of 4 does; short prompts and the turn tail after the snapshot take half the steps)
+            if T == self.T_dec and self.T_verify and len(ids) - pos > self.T_dec and not mis and \
+                    env("PREFILL_VERIFY_T", "1") == "1":
+                T = self.T_verify
             n = min(T, len(ids) - pos, (self.T_pre - mis) if mis else T)
             self.use_T(T)
             chunk = ids[pos:pos + n]
-            self.run_spec(chunk, start + pos, a_prev)
+            self.run_spec(chunk, start + pos, a_prev, host=pos + n == len(ids))
             # the last chunk's pick is the next token (sampled if a sampler is set; earlier chunks draw nothing, so
             # a seed gives the same text however the prompt is split); before the MTP run (it overwrites hid_src)
             last = self._pick_row(len(chunk) - 1) if pos + len(chunk) == len(ids) else -1

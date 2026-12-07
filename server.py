@@ -62,6 +62,13 @@ EXIT_HANG = 75
 THINK_FORCE = ("\n\nConsidering the limited time by the user, I have to give the solution based on the thinking "
                "directly now.\n</think>\n\n")
 THINK_BUDGET = [None]  # server default (--thinking-budget); None = no cap
+# Qwen4: precision overrides of the bfp4 default (TSUGUMI_QWEN4_PREC), the set the Qwen4 scripts use (doc/14)
+QWEN4_PREC = "gdn_in=bfp8,gdn_out=bfp8,attn_qkvg=bfp8,attn_o=bfp8"
+QWEN4_EFFORTS = ("xhigh", "high", "low", "off")
+QWEN4_DEFAULT_EFFORT = [None]  # --reasoning-effort for Qwen4 (None: thinking off unless the request asks)
+# OpenAI reasoning_effort values -> the Qwen4 template's
+QWEN4_EFFORT_MAP = {"none": "off", "minimal": "low", "low": "low", "medium": "high", "high": "high",
+                    "xhigh": "xhigh", "off": "off"}
 INKLING_EFFORT = [None]  # Inkling: default reasoning_effort (--reasoning-effort); None = the template's (0.9)
 SAMPLING_DEFAULTS = ["model"]  # --sampling-defaults: model (Qwen presets when temperature is not set) / greedy
 # must be set before tt-metal reads its runtime options (first ttnn import)
@@ -75,6 +82,10 @@ class Backend:
 
         from tsugumi.generator import Generator
         from tsugumi.model import Precision, Qwen35Engine
+
+        # Qwen4-35B-A3B (tsugumi/qwen4/, doc/14): its own engine; no images (the vision tower is not ported) and no
+        # batched decode
+        self.kind = "qwen4" if model_type(MODEL_DIR).startswith("qwen4") else ""
 
         t_all = time.perf_counter()
 
@@ -98,17 +109,25 @@ class Backend:
                 log.info(msg)
 
         with stage("tokenizer"):
-            self.tok = AutoTokenizer.from_pretrained(MODEL_DIR)
+            compat = os.path.join(MODEL_DIR, "tokenizer-compat")  # Qwen4: plain tokenizer files (no custom code)
+            self.tok = AutoTokenizer.from_pretrained(compat if os.path.isdir(compat) else MODEL_DIR)
         with stage("open device"):
             # batched decode (TSUGUMI_BATCH lanes) traces 2 more graphs per lane count (1, 2, 4, ..)
-            self.lanes = max(1, int(env("BATCH", "1")))
+            self.lanes = 1 if self.kind == "qwen4" else max(1, int(env("BATCH", "1")))
             trace_mb = int(env("TRACE_MB", "512" if self.lanes == 1 else "1024"))
             self.dev = ttnn.open_device(device_id=0, trace_region_size=trace_mb << 20, l1_small_size=24576)
         with stage(f"load weights ({CACHE}/bfp4; 2-3 min when not in the page cache)"):
-            self.eng = Qwen35Engine(self.dev, MODEL_DIR, Precision("bfp4"), f"{CACHE}/bfp4", max_seq=max_seq,
-                                    log=eng_log)
+            if self.kind == "qwen4":
+                from tsugumi.qwen4.engine import Qwen4Engine
+                over = dict(kv.split("=") for kv in env("QWEN4_PREC", QWEN4_PREC).split(",") if kv)
+                self.eng = Qwen4Engine(self.dev, MODEL_DIR, Precision("bfp4", **over), f"{CACHE}/bfp4",
+                                       max_seq=max_seq, log=eng_log)
+            else:
+                self.eng = Qwen35Engine(self.dev, MODEL_DIR, Precision("bfp4"), f"{CACHE}/bfp4", max_seq=max_seq,
+                                        log=eng_log)
+        self.images_on = env("IMAGES", "1") == "1" and self.kind != "qwen4"
         self.vision_tt = None
-        if env("IMAGES", "1") == "1" and env("VISION_DEVICE", "1") == "1":  # before the traces (persistent buffers)
+        if self.images_on and env("VISION_DEVICE", "1") == "1":  # before the traces (persistent buffers)
             from tsugumi.vision_tt import VisionTT
             with stage("vision encoder weights (bfp8, ~0.5 GiB)"):
                 self.vision_tt = VisionTT(self.dev, MODEL_DIR, f"{CACHE}/bfp4", log=log.info)
@@ -138,7 +157,7 @@ class Backend:
         self.lock = threading.Lock()
         self.sched = None  # batch scheduler (owns the device; requests do not take the lock for their whole run)
         self.vision = None
-        if env("IMAGES", "1") == "1":  # image input; the embeddings are looked up by virtual token ids
+        if self.images_on:  # image input; the embeddings are looked up by virtual token ids
             from tsugumi.vision import ImageTokens, VisionEncoder
             with stage("image preprocessing" + (" and CPU vision encoder" if self.vision_tt is None else "")):
                 self.vision = VisionEncoder(MODEL_DIR, log=log.info, tt=self.vision_tt, device_lock=self.lock,
@@ -747,6 +766,9 @@ def make_app(backend, api_keys=(), board=None):
         if getattr(backend, "kind", "") == "inkling":
             meta = dict(weights=f"experts {backend.eng.experts}, other bfp8", kv_cache="bfp8",
                         max_seq=backend.max_seq, model_dir=MODEL_DIR, engine="tsugumi (Inkling 2, Tenstorrent Blackhole)")
+        elif getattr(backend, "kind", "") == "qwen4":
+            meta = dict(weights=f"bfp4 ({env('QWEN4_PREC', QWEN4_PREC)})", kv_cache="fp8 (e4m3)",
+                        max_seq=backend.max_seq, model_dir=MODEL_DIR, engine="tsugumi (Qwen4, Tenstorrent P100A)")
         else:
             meta = dict(weights="bfp4", kv_cache=env("KV_DTYPE", "bfp8"), max_seq=backend.max_seq,
                         model_dir=MODEL_DIR, engine="tsugumi (Tenstorrent P100A)")
@@ -1012,7 +1034,27 @@ def make_app(backend, api_keys=(), board=None):
         # one model: any requested name is accepted; an alias is echoed back, anything else gets the first name
         model_name = body.get("model") if body.get("model") in MODEL_NAMES else MODEL_NAMES[0]
         kw = dict(body.get("chat_template_kwargs") or {})
-        thinking = bool(kw.pop("enable_thinking", False))
+        if getattr(backend, "kind", "") == "qwen4":
+            # Qwen4 template: reasoning_effort xhigh / high / low / off, which enable_thinking must agree with.
+            # OpenAI's top-level reasoning_effort (none / minimal / low / medium / high / xhigh) is mapped. Neither
+            # set: --reasoning-effort, else thinking off (as for Qwen3.8)
+            eff = kw.pop("reasoning_effort", None) or body.get("reasoning_effort")
+            en = kw.pop("enable_thinking", None)
+            if eff is None and en is None:
+                eff = QWEN4_DEFAULT_EFFORT[0]
+            if eff is not None:
+                if str(eff) not in QWEN4_EFFORT_MAP:
+                    return bad_request(f"reasoning_effort: {eff!r} (xhigh, high, medium, low, minimal, none / off)")
+                eff = QWEN4_EFFORT_MAP[str(eff)]
+            if en is None:
+                en = eff not in (None, "off")
+            thinking = bool(en)
+            if thinking and eff == "off" or not thinking and eff not in (None, "off"):
+                return bad_request(f"enable_thinking {str(thinking).lower()} with reasoning_effort {eff}")
+            if thinking:
+                kw["reasoning_effort"] = eff or "high"
+        else:
+            thinking = bool(kw.pop("enable_thinking", False))
         tb = body.get("thinking_budget", kw.pop("thinking_budget", None))
         if tb is None:
             tb = THINK_BUDGET[0]
@@ -1037,8 +1079,10 @@ def make_app(backend, api_keys=(), board=None):
             ids = ids + backend.tok.encode(forced, add_special_tokens=False)
         rid = "chatcmpl-" + uuid.uuid4().hex[:24]
         tag = rid[-6:]
-        params = {"_pre": ["thinking"] if thinking and think is None else [], "_think": think,
-                  "_mode": "thinking" if thinking else "instruct",
+        params = {"_pre": ([f"thinking {kw.get('reasoning_effort', '')}".strip()] if thinking and think is None
+                           else []), "_think": think,
+                  "_mode": "qwen4" if getattr(backend, "kind", "") == "qwen4" else
+                           ("thinking" if thinking else "instruct"),
                   "_post": ([f"tools {len(tools)}"] if tools else []) +
                            ([f"images {imgs['n']} ({imgs['tokens']} tok, {imgs['encoded']} encoded in "
                              f"{imgs['seconds']:.1f}s)"] if imgs else [])}
@@ -1329,7 +1373,11 @@ def main():
     inkling = model_type(MODEL_DIR).startswith("inkling")
     if a.max_seq is None:
         a.max_seq = 32768 if inkling else 262144
-    if a.reasoning_effort:
+    if a.reasoning_effort and model_type(MODEL_DIR).startswith("qwen4"):
+        if a.reasoning_effort not in QWEN4_EFFORT_MAP:
+            ap.error(f"--reasoning-effort {a.reasoning_effort}: one of {', '.join(QWEN4_EFFORT_MAP)}")
+        QWEN4_DEFAULT_EFFORT[0] = QWEN4_EFFORT_MAP[a.reasoning_effort]
+    elif a.reasoning_effort:
         from tsugumi.inkling.chat import effort_value
         e = a.reasoning_effort
         INKLING_EFFORT[0] = effort_value(float(e) if e.replace(".", "", 1).isdigit() else e)
@@ -1383,24 +1431,30 @@ def log_settings(a, inkling=False):
             log.info(f"  {k:15s} {v}")
         return
     ngram = "off" if g("NGRAM", "3") == "0" else f"when >= {g('NGRAM_MIN', '6')} tokens repeat"
+    q4 = model_type(MODEL_DIR).startswith("qwen4")
+    mode_of = lambda m: "qwen4" if q4 else m  # the preset a mode uses
     items = [
-        ("model", MODEL_DIR), ("served as", ", ".join(MODEL_NAMES)), ("weights cache", CACHE),
+        ("model", MODEL_DIR + (f" (Qwen4; bfp4 + {g('QWEN4_PREC', QWEN4_PREC)})" if q4 else "")),
+        ("served as", ", ".join(MODEL_NAMES)), ("weights cache", CACHE),
         ("listen", f"{a.host}:{a.port}"), ("auth", a.auth),
         ("max_seq", f"{a.max_seq} tokens"),
         ("sampling", "greedy unless temperature > 0" if a.sampling_defaults == "greedy" else
                      "no temperature: " + "; ".join(
                          f"{m} t={p['temperature']} top_p={p.get('top_p', 1.0)} top_k={p.get('top_k', 0)}"
                          + (f" pp={p['presence_penalty']}" if p.get('presence_penalty') else "")
-                         for m, p in PRESETS.items() if m != "completion" and (m == "inkling") == inkling)),
+                         for m, p in PRESETS.items() if m == mode_of(m) and m in
+                         (("qwen4",) if q4 else ("thinking", "instruct")))),
         ("thinking", "no default budget" if a.thinking_budget < 0 else f"default budget {a.thinking_budget} tokens"),
-        ("KV cache", g("KV_DTYPE", "bfp8")),
+        ("KV cache", "fp8 e4m3 (QSA)" if q4 else g("KV_DTYPE", "bfp8")),
+        *([("thinking default", f"reasoning_effort {a.reasoning_effort}" if a.reasoning_effort else
+                                "off unless the request sets reasoning_effort / enable_thinking")] if q4 else []),
         ("prefill", f"large T {g('LARGE_T', '2048')} (on={g('LARGE_PREFILL', '1')}), SDPA {g('PREFILL_SDPA', 'hifi2')}"),
         ("drafts", f"MTP (vocab {'63,168' if g('DRAFT_VOCAB', '1') == '1' else 'full'}), n-gram {ngram}, "
                    f"verify T 4 / {g('VERIFY_T', '8')}"),
-        ("images", "off" if g("IMAGES", "1") != "1" else
+        ("images", "off (not ported for Qwen4)" if q4 else "off" if g("IMAGES", "1") != "1" else
                    f"on (ViT on the {'device' if g('VISION_DEVICE', '1') == '1' else 'CPU'}, max {g('IMAGE_MAX_PIXELS', str(1 << 20))} pixels/image, "
                    f"cache {g('IMAGE_CACHE_TOKENS', '65536')} tokens, URL fetch={g('IMAGE_FETCH', '1')})"),
-        ("batch", "off (one request at a time)" if int(g("BATCH", "1")) <= 1 else
+        ("batch", "off (one request at a time)" if q4 or int(g("BATCH", "1")) <= 1 else
                   f"{g('BATCH', '1')} lanes (concurrent requests share each step)"),
         ("conversations", f"multi={g('MULTI_CONV', '1')} max={g('MAX_CONVS', '8')} snapshot={g('SNAPSHOT', '1')}"),
         ("hang detection", f"device timeout {os.environ.get('TT_METAL_OPERATION_TIMEOUT_SECONDS')}s, "

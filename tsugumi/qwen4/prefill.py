@@ -226,6 +226,23 @@ class Qwen4LargePrefill(LargePrefill):
         ttnn.deallocate(o)
         return out
 
+    def _warmup_more(self, mtp):
+        """Every bucket once past position 2050, where the QSA indexer selects blocks: its score / KV-write kernels
+        and the QSA attention kernels are made per T on first use and allocate device buffers. Made after the trace
+        capture, a trace replay overwrote them and the next long prefill hung (test_reuse --qwen4, prompt 3,358)."""
+        e = self.eng
+        S = 2048
+        T = self.t_min
+        while T <= self.t_max:
+            if S + T > e.max_seq:
+                break
+            for n in (T, T - 1):
+                e.reset_spec()
+                e.toks = [0] * S
+                self.run([0] * n, start=S, with_mtp=mtp)
+            T *= 2
+        e.reset_spec()
+
     # ---------------- state hand-off ----------------
     def _enter(self):
         super()._enter()
@@ -249,14 +266,22 @@ class Qwen4LargePrefill(LargePrefill):
         self.ple_carry = None
         super()._exit()
 
-    def save_state(self):
-        self._enter()
-        snap = {i: (ttnn.to_torch(self.state[i]), ttnn.to_torch(self.carry[i])) for i in self.state}
-        snap["ple"] = ttnn.to_torch(self.ple_carry)
-        self._exit()
+    def _hand_tensors(self):
+        return super()._hand_tensors() + [self.ple_carry]
+
+    def _set_hand(self, ts):
+        super()._set_hand(ts[:-1])
+        self.ple_carry = ts[-1]
+
+    def _host_from(self, ts):
+        snap = super()._host_from(ts[:-1])
+        snap["ple"] = ttnn.to_torch(ts[-1])
         return snap
 
     def restore_state(self, snap):
+        snap = self._restore_dev(snap)
+        if snap is None:
+            return
         up = lambda t, dt: ttnn.from_torch(t, dtype=dt, layout=ttnn.TILE_LAYOUT, device=self.dev, memory_config=DRAM)
         gdn = {i: v for i, v in snap.items() if i != "ple"}
         self.state = {i: up(st, ttnn.float32) for i, (st, _) in gdn.items()}

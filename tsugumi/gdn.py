@@ -17,6 +17,13 @@ from .ops import DecodeLinear, has_cache
 _L1 = ttnn.L1_MEMORY_CONFIG
 
 
+def zero_(t):
+    """Zero a device tensor in place (its buffer stays: traces keep reading it). On the device: uploading host
+    zeros took ~130 ms for the 30 GDN layers' snapshots (the first prompt of a new conversation waited for it);
+    ttnn.zeros + copy ~60 ms (ttnn.zeros builds the tensor on the host); fill 3 ms (and clears NaN, unlike x * 0)."""
+    ttnn.fill(t, 0.0, output_tensor=t)
+
+
 class GDNWeights:
     """Host-side (torch) GDN weights in HF orientation."""
 
@@ -212,11 +219,8 @@ class GDNDecode:
         self.consts_by_T[key] = GDNFusedKernel.make_consts(self.dev, self._norm_w_host, T)
 
     def reset_spec(self):
-        zero = lambda t: ttnn.copy_host_to_device_tensor(
-            ttnn.from_torch(torch.zeros(tuple(t.shape)), dtype=t.dtype, layout=ttnn.TILE_LAYOUT), t)
-        zero(self.Hc)
-        zero(self.Bp)
-        zero(self.snap)
+        for t in (self.Hc, self.Bp, self.snap):
+            zero_(t)
 
     def forward_spec(self, x, sh):
         """x [1,1,32,H] rows 0..T-1 = tokens. sh: shared step tensors (m_hist, m_shift[4], idx)."""
