@@ -473,6 +473,23 @@ class Qwen35Engine:
             return (s, s + j // gw, s + j % gw)
         return pos + delta
 
+    def _rope_table(self, pos, T):
+        """cos, sin [1, 1, T, HD] float32 of positions pos..pos+T-1: _rope_rows of each, vectorized when every
+        position is a text one (2,048 rows: ~30 ms one by one)."""
+        ps = [self.rope_pos(pos + i) for i in range(T)] if self.mrope else None
+        if ps is not None and any(isinstance(p, tuple) for p in ps):
+            cs = [self._rope_rows(pos + i) for i in range(T)]
+            return torch.cat([c for c, _ in cs], dim=2), torch.cat([s_ for _, s_ in cs], dim=2)
+        pv = torch.tensor(ps, dtype=torch.float64) if ps is not None else \
+            torch.arange(pos, pos + T, dtype=torch.float64)
+        f = pv[:, None] * self.inv_freq[None, :]
+        emb = torch.cat([f, f], dim=1)
+        cos = torch.ones(T, self.HD, dtype=torch.float64)
+        sin = torch.zeros(T, self.HD, dtype=torch.float64)
+        cos[:, :self.rope_dim] = emb.cos()
+        sin[:, :self.rope_dim] = emb.sin()
+        return cos.float().view(1, 1, T, -1), sin.float().view(1, 1, T, -1)
+
     def _rope_bf(self, pos):
         """_rope_rows(pos) as bf16 (memoized: the decode steps and MTP passes revisit nearby positions)."""
         c = self.__dict__.setdefault("_rope_memo", {})

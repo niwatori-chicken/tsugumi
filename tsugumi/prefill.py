@@ -459,9 +459,8 @@ class LargePrefill:
             mk = torch.zeros(1, 1, T, 1)
             mk[0, 0, :n] = 1.0
             mask = up(mk, ttnn.float32)
-        cs = [e._rope_rows(pos + i) for i in range(T)]
-        cos = up(torch.cat([c for c, _ in cs], dim=2))  # [1,1,T,HD]
-        sin = up(torch.cat([s_ for _, s_ in cs], dim=2))
+        ct, st = e._rope_table(pos, T)
+        cos, sin = up(ct), up(st)  # [1,1,T,HD]
         nb = T // self.BS
         e.pager.ensure(pos + T)  # padded rows write KV too
         blk = e.pager.blocks[pos // self.BS: pos // self.BS + nb]

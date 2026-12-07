@@ -247,7 +247,7 @@ class Indexer:
         return ttnn.experimental.topk_large_indices(s, k=NSEL)
 
     # ---- large-T prefill: x [1,1,T,H] (DRAM), positions start.. (start % 64 == 0) ----
-    def prefill(self, x, T, pos, start_t, pt, rope_rows, mm, select=True):
+    def prefill(self, x, T, pos, start_t, pt, rope_table, mm, select=True):
         """Writes the raw and compressed keys of the chunk; returns the top-512 ids [T, 512] (select) or None."""
         dev, nb, BS = self.dev, self.nb, self.BS
         up = lambda t: ttnn.from_torch(t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev)
@@ -264,7 +264,7 @@ class Indexer:
         ttnn.deallocate(m)
         kb = self._norm(mf, self.k_norm, _DRAM)
         ttnn.deallocate(mf)
-        kcos, ksin, qcos, qsin = self._prefill_rope(T, pos, rope_rows)
+        kcos, ksin, qcos, qsin = self._prefill_rope(T, pos, rope_table)
         kf = self._rope(kb, kcos, ksin, _DRAM)
         ttnn.deallocate(kb)
         kr = ttnn.typecast(kf, ttnn.bfloat16)
@@ -317,7 +317,7 @@ class Indexer:
 
     _rope_cache = {}
 
-    def _prefill_rope(self, T, pos, rope_rows):
+    def _prefill_rope(self, T, pos, rope_table):
         """cos / sin of the chunk's blocks [1,1,T/4,128] (positions pos + 4j) and of the q rows [1,1,T*4,128] (row
         4t + h: position pos + t), shared by the layers of one chunk."""
         key = (id(self.dev), T, pos)
@@ -327,9 +327,8 @@ class Indexer:
                 ttnn.deallocate(t)
             up = lambda t: ttnn.from_torch(t.to(torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
                                            device=self.dev)
-            rows = [rope_rows(pos + i) for i in range(T)]
-            cos = torch.cat([a for a, _ in rows], dim=2)[..., :IHD]  # [1,1,T,128]
-            sin = torch.cat([b for _, b in rows], dim=2)[..., :IHD]
+            cos, sin = rope_table(pos, T)
+            cos, sin = cos[..., :IHD], sin[..., :IHD]  # [1,1,T,128]
             c["key"] = key
             rep = lambda t: t.repeat_interleave(NIH, dim=2)  # [1,1,T*4,128]
             c["t"] = (up(cos[:, :, 0::CR]), up(sin[:, :, 0::CR]), up(rep(cos)), up(rep(sin)))

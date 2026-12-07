@@ -5,6 +5,8 @@ the tail after the last chunk), for picking what to fuse.
       [--layers 8]
   python scripts/qwen4_profile_step.py --summary [--part gr]     (same labels file and summary)
   python scripts/qwen4_profile_prefill.py [T] [P0] --wall [--layers N]   (wall time of the chunk, no profiler)
+  python scripts/qwen4_profile_prefill.py [T] [P0] --parts   (no profiler: wall time per part, a device
+      synchronization at each part boundary; every layer. The device profiler drops markers even at 4 layers)
 --layers: only the first N layers (default 8: the profiler's buffers overflow on ~40 layers). The profiled chunk runs
 with a device synchronization and a 5 ms pause after each part (Qwen4LargePrefill.mark); P0 > 0: the context before
 it is prefilled first (QSA selects past 2,051 tokens)."""
@@ -29,7 +31,8 @@ def main():
     args = [a for i, a in enumerate(sys.argv[1:]) if not a.startswith("--") and sys.argv[i] != "--layers"]
     T = int(args[0]) if args else 2048
     P0 = int(args[1]) if len(args) > 1 else 0
-    wall = "--wall" in sys.argv
+    parts = "--parts" in sys.argv
+    wall = "--wall" in sys.argv or parts
     NL = int(sys.argv[sys.argv.index("--layers") + 1]) if "--layers" in sys.argv else (None if wall else 8)
     tok = Tokenizer.from_file(f"{MODEL}/tokenizer-compat/tokenizer.json")
     ids = tok.encode(open("/mnt/HDD/eval/ja_eval.txt").read() + open("/mnt/HDD/eval/en_eval.txt").read()).ids
@@ -64,6 +67,39 @@ def main():
         for _ in range(2):
             w = chunk()
         print(f"T={T} P0={P0} layers={NL or len(eng.layers)}: wall {w * 1e3:.1f} ms ({T / w:.0f} tok/s)", flush=True)
+        if parts:
+            acc, cnt, st = {}, {}, {}
+
+            def pmark(lab):
+                ttnn.synchronize_device(dev)
+                t = time.perf_counter()
+                acc[lab] = acc.get(lab, 0.0) + t - st["t"]
+                cnt[lab] = cnt.get(lab, 0) + 1
+                st["t"] = t
+
+            for it in range(2):  # the second is reported
+                acc.clear(), cnt.clear()
+                eng.reset_spec()
+                if P0:
+                    lp.run(ids[:P0], start=0, with_mtp=True)
+                ttnn.synchronize_device(dev)
+                lp.mark = pmark
+                st["t"] = t0 = time.perf_counter()
+                lp.run(ids[P0:P0 + T], start=P0, with_mtp=True)
+                lp.mark = None
+                ttnn.synchronize_device(dev)
+                tot = time.perf_counter() - t0
+            tail = tot - sum(acc.values())
+            print(f"parts (synchronized: total {tot * 1e3:.1f} ms; the label is the part that ENDS at the mark)")
+            for lab, v in sorted(acc.items(), key=lambda kv: -kv[1]):
+                print(f"  {lab:8s} {v * 1e3:8.1f} ms  {v / tot:6.1%}  x{cnt[lab]}  ({v / cnt[lab] * 1e3:.2f} ms each)")
+            print(f"  {'tail':8s} {tail * 1e3:8.1f} ms")
+            lp.timing.clear()
+            eng.reset_spec()
+            lp.run(ids[P0:P0 + T], start=P0, with_mtp=True)
+            ttnn.synchronize_device(dev)
+            print("host in _chunk (one more run): " + ", ".join(f"{k} {v * 1e3:.1f} ms" for k, v in lp.timing.items()))
+            return
         if wall:
             return
         labels = []

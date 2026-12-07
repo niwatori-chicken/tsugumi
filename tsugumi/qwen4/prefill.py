@@ -115,6 +115,30 @@ class Qwen4LargePrefill(LargePrefill):
         ttnn.deallocate(mw)
         return ttnn.typecast(a, ttnn.bfloat16) if a.dtype != ttnn.bfloat16 else a, inj
 
+    def _gr_f(self, gr, h4, T, pend):
+        """The fused gated residual (QWEN4_PF_GRF, doc/14): the previous block's injection pend = (o, inj) applied on
+        the way in with the RMS statistics (hc_pre), the down projection of the unnormalized streams, the stream sum
+        scaled by 1/rms + silu / the injection weights (hc_gmid), the up projection, the mixing scaled by 1/rms.
+        -> (a [1,1,T,H], inj [1,HC,T,32] or None, h4' (h4 itself when pend is None))."""
+        w, k, HC = self.gr[id(gr)], self.eng.cx.kern, self.HC
+        o, inj = pend if pend is not None else (None, None)
+        h2, R = k.pre(h4, o, inj, self.eng.eps)
+        d4 = self._mmx(h2, w["wd4"], dtype=ttnn.float32)  # [1,HC,T,Rk(+32)]
+        act, injn = k.gmid(d4, R, gr.Rk // 32, gr.combine, HC)
+        ttnn.deallocate(d4)
+        m = self._mmx(act, gr.wu)  # [1,1,T,HC*H]
+        ttnn.deallocate(act)
+        a = k.mix(m, h2, gr.nw, HC, R)
+        ttnn.deallocate(m)
+        ttnn.deallocate(R)
+        return a, injn, h2
+
+    def _apply_pend(self, h4, pend):
+        """h4 + inj_s * o (hc_pre; its 1/rms output is not needed)."""
+        h2, R = self.eng.cx.kern.pre(h4, pend[0], pend[1], self.eng.eps)
+        ttnn.deallocate(R)
+        return h2
+
     def _sum_streams(self, x4, T):
         """[1,HC,T,N] -> [1,1,T,N]: slices and adds (ttnn.sum over dim 1 of an fp32 tensor runs as transpose + reduce
         + transpose: ~1 ms at T=2048, doc/14)."""
@@ -249,21 +273,28 @@ class Qwen4LargePrefill(LargePrefill):
         t0 = time.perf_counter()
         xe = torch.zeros(1, 1, T, e.H, dtype=torch.bfloat16)
         xe[0, 0, :n] = e.embed_rows(toks)
-        eg = torch.zeros(1, 1, T, e.H, dtype=torch.bfloat16)
-        eg[0, 0, :n] = rows.result() if rows is not None else self._ngram_rows(e.toks[:pos], toks)
-        self.timing["ngram"] = self.timing.get("ngram", 0.0) + time.perf_counter() - t0
+        self.timing["embed"] = self.timing.get("embed", 0.0) + time.perf_counter() - t0
+
+        def ngram_rows():  # waited for only at the PLE layer: the device runs the layers before it meanwhile
+            t1 = time.perf_counter()
+            eg = torch.zeros(1, 1, T, e.H, dtype=torch.bfloat16)
+            eg[0, 0, :n] = rows.result() if rows is not None else self._ngram_rows(e.toks[:pos], toks)
+            self.timing["ngram"] = self.timing.get("ngram", 0.0) + time.perf_counter() - t1
+            return up(eg)
+        tk = lambda k, t: self.timing.__setitem__(k, self.timing.get(k, 0.0) + time.perf_counter() - t)
+        t0 = time.perf_counter()
         x = up(xe)
         h4 = ttnn.concat([x] * self.HC, dim=1, memory_config=DRAM)  # the embedding in every stream
         ttnn.deallocate(x)
-        eng_rows = up(eg)
         mask = None
         if n < T:
             mk = torch.zeros(1, 1, T, 1)
             mk[0, 0, :n] = 1.0
             mask = up(mk, ttnn.float32)
-        cs = [e._rope_rows(pos + i) for i in range(T)]
-        cos = up(torch.cat([c for c, _ in cs], dim=2))
-        sin = up(torch.cat([s_ for _, s_ in cs], dim=2))
+        tk("upload", t0)
+        t0 = time.perf_counter()
+        ct, st = e._rope_table(pos, T)
+        cos, sin = up(ct), up(st)
         nb = T // self.BS
         e.pager.ensure(pos + T)
         blk = e.pager.blocks[pos // self.BS: pos // self.BS + nb]
@@ -272,11 +303,76 @@ class Qwen4LargePrefill(LargePrefill):
         sdpa_cfg = self._sdpa_cfg(T, pos)
         ttnn.copy_host_to_device_tensor(ttnn.from_torch(torch.tensor([pos], dtype=torch.int32), dtype=ttnn.int32),
                                         self.start_t)
+        tk("rope_pt", t0)
         mark = self.mark or (lambda lab: None)  # profiling (scripts/qwen4_profile_prefill.py): sync after each part
         mark("input")
+        if env("QWEN4_PF_GRF", "1") == "1":
+            h4 = self._layers_f(h4, T, n, pos, cos, sin, pt_chunk, pt_full, sdpa_cfg, mask, ngram_rows, mark)
+        else:
+            h4 = self._layers(h4, T, n, pos, cos, sin, pt_chunk, pt_full, sdpa_cfg, mask, ngram_rows, mark)
+        if with_mtp and e.mtp is not None:
+            self._mtp_kv(xe, h4, prev_hid, T, pos, cos, sin, pt_chunk)
+            mark("mtp")
+        for t in (cos, sin, pt_chunk) + ((mask,) if mask is not None else ()):
+            ttnn.deallocate(t)
+        return h4, T, n
+
+    def _layers_f(self, h4, T, n, pos, cos, sin, pt_chunk, pt_full, sdpa_cfg, mask, ngram_rows, mark):
+        """The layers with the fused gated residual (_gr_f): each block's injection is applied by the next one."""
+        e = self.eng
+        pend = None
+
+        def gr(G, h4, pend):
+            a, inj, h2 = self._gr_f(G, h4, T, pend)
+            if h2 is not h4:
+                ttnn.deallocate(h4)
+            if pend is not None:
+                ttnn.deallocate(pend[0])
+                ttnn.deallocate(pend[1])
+            return a, inj, h2
+
         for i, L in enumerate(e.layers):
             if i == e.ple_layer:
+                if pend is not None:
+                    h2 = self._apply_pend(h4, pend)
+                    for t in (h4,) + pend:
+                        ttnn.deallocate(t)
+                    h4, pend = h2, None
+                eng_rows = ngram_rows()
                 h2 = self._ple(h4, eng_rows, T, n)
+                ttnn.deallocate(eng_rows)
+                ttnn.deallocate(h4)
+                h4 = h2
+                mark("ple")
+            a, inj, h4 = gr(L["gr_attn"], h4, pend)
+            mark("gr")
+            if L["type"] == "linear_attention":
+                o = self._gdn(i, L["mix"], a, T, n, mask)
+                mark("gdn")
+            else:
+                o = self._attn(L["mix"], a, T, pos, cos, sin, pt_chunk, pt_full, sdpa_cfg)
+                mark("attn")
+            ttnn.deallocate(a)
+            a, inj, h4 = gr(L["gr_mlp"], h4, (o, inj))
+            mark("gr")
+            o = self._mlp(L["mlp"], a)
+            ttnn.deallocate(a)
+            mark("moe")
+            pend = (o, inj)
+            _dbg(self.dev, f'layer {i} done')
+        h2 = self._apply_pend(h4, pend)
+        for t in (h4,) + pend:
+            ttnn.deallocate(t)
+        mark("inject")
+        return h2
+
+    def _layers(self, h4, T, n, pos, cos, sin, pt_chunk, pt_full, sdpa_cfg, mask, ngram_rows, mark):
+        e = self.eng
+        for i, L in enumerate(e.layers):
+            if i == e.ple_layer:
+                eng_rows = ngram_rows()
+                h2 = self._ple(h4, eng_rows, T, n)
+                ttnn.deallocate(eng_rows)
                 ttnn.deallocate(h4)
                 h4 = h2
                 mark("ple")
@@ -305,13 +401,7 @@ class Qwen4LargePrefill(LargePrefill):
             h4 = h2
             mark("inject")
             _dbg(self.dev, f'layer {i} done')
-        ttnn.deallocate(eng_rows)
-        if with_mtp and e.mtp is not None:
-            self._mtp_kv(xe, h4, prev_hid, T, pos, cos, sin, pt_chunk)
-            mark("mtp")
-        for t in (cos, sin, pt_chunk) + ((mask,) if mask is not None else ()):
-            ttnn.deallocate(t)
-        return h4, T, n
+        return h4
 
     def _mtp_kv(self, xe, h4, prev_hid, T, pos, cos, sin, pt_chunk):
         """MTP row j at position pos+j = (main h at pos+j-1, token at pos+j): only its KV is needed."""
@@ -382,7 +472,7 @@ class Qwen4LargePrefill(LargePrefill):
             return None
         e = self.eng
         sel = select and pos + T - 1 > 2050
-        return A.idx.prefill(h, T, pos, self.start_t, pt, e._rope_rows, lambda x, w: self._mm(x, w, n=False),
+        return A.idx.prefill(h, T, pos, self.start_t, pt, e._rope_table, lambda x, w: self._mm(x, w, n=False),
                              select=sel)
 
     def _fill_kv(self, A, k, v, pt_chunk):

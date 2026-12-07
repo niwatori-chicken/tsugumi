@@ -15,7 +15,8 @@ void kernel_main() {
     constexpr uint32_t TT = get_compile_time_arg_val(1);
     constexpr uint32_t HC = get_compile_time_arg_val(2);
     constexpr uint32_t NC = get_compile_time_arg_val(3);
-    constexpr uint32_t c_M = 0, c_H = 1, c_N = 2, c_O = 3;
+    constexpr uint32_t RN = get_compile_time_arg_val(4);  // H' unnormalized: also times R_s (hc_mix_reader.cpp)
+    constexpr uint32_t c_M = 0, c_H = 1, c_N = 2, c_O = 3, c_R = 4;
     constexpr uint32_t N = Ht * TT;
     const uint32_t c = get_absolute_logical_y() * GX + get_absolute_logical_x();
     if (c >= NC) {
@@ -51,6 +52,13 @@ void kernel_main() {
         for (uint32_t s = 0; s < HC; ++s) {
             mul_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(c_N, s, s);
         }
+        if constexpr (RN) {
+            cb_wait_front(c_R, HC);
+            mul_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(c_R);
+            for (uint32_t s = 0; s < HC; ++s) {
+                mul_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(c_R, s, s);
+            }
+        }
         add_binary_tile_init();
         for (uint32_t s = 1; s < HC; ++s) {
             add_binary_tile(0, s, 0);
@@ -63,6 +71,7 @@ void kernel_main() {
         tile_regs_release();
         cb_pop_front(c_M, HC);
         cb_pop_front(c_H, HC);
+        if constexpr (RN) cb_pop_front(c_R, HC);
     }
     if (jprev != 0xFFFFFFFF) {
         cb_pop_front(c_N, HC);
