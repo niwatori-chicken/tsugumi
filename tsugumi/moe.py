@@ -175,6 +175,9 @@ class MoEDecode:
         val, idx = ttnn.topk(logits, k=k, dim=-1, largest=True, sorted=True)
         tick("topk")
         comb = env("MOE_PF_COMB", "1") == "1" and H % 512 == 0 and self.mm_dn.RT == 1
+        if comb and self.mm_gf is not None and env("MOE_PF_FUSE", "1") == "1" and env("MOE_PF_GATH", "1") == "1" \
+                and env("MOE_PF_DEV", "1") == "1" and T % 32 == 0:
+            return self._routed_dev(h, val, idx, overlap, tick)
         extra, hr = None, None
         if comb and env("MOE_PF_ASYNC", "1") == "1":
             hv = ttnn.from_device(val, blocking=False)
@@ -298,6 +301,85 @@ class MoEDecode:
         ttnn.deallocate(Ow)
         tick("combine")
         return (out, extra) if overlap is not None else out
+
+    def _routed_dev(self, h, val, idx, overlap, tick):
+        """_routed_c with the schedule made on the device (kernels/moe_route.cpp, TSUGUMI_MOE_PF_DEV, default 1): no
+        host round trip, so the device runs the layer without waiting (the host ~0.65 ms a layer, doc/14)."""
+        T, H, E, k, I = h.shape[-2], self.H, self.E, self.k, self.I
+        Rm = -(-(T * k + 31 * E) // 32) * 32
+        ws = ttnn.softmax(val, dim=-1, compute_kernel_config=self.ck, memory_config=_DRAM)
+        ttnn.deallocate(val)
+        hr = ttnn.to_layout(h, ttnn.ROW_MAJOR_LAYOUT, memory_config=_DRAM)
+        st, tb, sg, sd = self._pf_route(idx, ws, T, Rm)
+        ttnn.deallocate(idx)
+        ttnn.deallocate(ws)
+        tick("route")
+        extra = overlap() if overlap is not None else None
+        tick("enqueue shared")
+        a2 = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, Rm, I]), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.dev, _DRAM)
+        self.mm_gf.launch(hr, self.w_gu, a2, sg, gather=(hr, st, T))  # gather + gate/up + silu * up
+        for t in (hr, st, sg):
+            ttnn.deallocate(t)
+        tick("gemm gu")
+        Y = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, Rm, H]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, self.dev,
+                                           _DRAM)
+        self.mm_dn.launch(a2, self.w_dn, Y, sd)
+        ttnn.deallocate(a2)
+        ttnn.deallocate(sd)
+        tick("gemm dn")
+        out = self._pf_combine(Y, tb, T)
+        ttnn.deallocate(Y)
+        ttnn.deallocate(tb)
+        tick("combine")
+        return (out, extra) if overlap is not None else out
+
+    def _pf_route(self, idx, ws, T, Rm):
+        """kernels/moe_route.cpp on one core: idx [T, k] uint16 / ws [T, k] bf16 (TILE) -> SRC [Rm/32, 32], TBL [T, 2k],
+        the gate/up and down GEMM schedules [n cores, SW] (row-major uint32, DRAM)."""
+        import os as _os
+        E, k = self.E, self.k
+        g, d = self.mm_gf, self.mm_dn
+        nc = len(g.coords)
+        assert g.U == d.U and g.nr_max == d.nr_max
+        assert max(g.max_units(Rm, E), d.max_units(Rm, E)) <= nc * g.U, "raise MoEGemm U"
+        mc = _os.environ.get("MOE_ROUTE_MC", "1") == "1"  # C + 2 cores (moe_route_mc.cpp); 0: one core
+        TT = T // 32
+        C = max(c for c in range(1, 17) if TT % c == 0) if mc else 1
+        mk = lambda mem, *s: ttnn.allocate_tensor_on_device(ttnn.Shape(list(s)), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT,
+                                                            self.dev, mem)
+        # SRC in L1 for the multi-core one (its entries are scattered by inline writes, which DRAM does not take)
+        st = mk(ttnn.L1_MEMORY_CONFIG if mc else _DRAM, 1, 1, Rm // 32, 32)
+        tb, sg, sd = mk(_DRAM, 1, 1, T, 2 * k), mk(_DRAM, 1, 1, nc, g.SW), mk(_DRAM, 1, 1, nc, d.SW)
+        ins = [idx, ws, st, tb, sg, sd]
+        acc = lambda t: ttnn.TensorAccessorArgs(t).get_compile_time_args()
+        ct = [T, k, E, Rm, nc, g.U, g.SW, g.nr_max, g.Nt // g.NN, g.NN // 2, d.Nt // d.NN, d.NN] + ([C] if mc else [])
+        for t in ins:
+            ct += acc(t)
+        crt = [t.buffer_address() for t in ins]
+        gx = self.dev.compute_with_storage_grid_size().x
+        if mc:
+            scratch = C * E * 4 + (TT // C) * 2048 + (T // C) * 2 * k * 4 + 128 + E * 4 + nc * g.U * 16 + nc * g.SW * 4
+            for c in range(C + 2):
+                w = self.dev.worker_core_from_logical_core(ttnn.CoreCoord(c % gx, c // gx))
+                crt += [w.x, w.y]
+            core = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 1, (C + 1) // gx))])
+            sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=core, initial_value=0) for i in (0, 1)]
+        else:
+            scratch = TT * 2048 + Rm * 4 + T * 2 * k * 4 + nc * g.U * 16 + nc * g.SW * 4
+            core = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))])
+            sems = []
+        scratch = -(-scratch // 4096) * 4096
+        kd = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "..", "kernels")
+        prog = ttnn.ProgramDescriptor(kernels=[ttnn.KernelDescriptor(
+            kernel_source=_os.path.join(kd, "moe_route_mc.cpp" if mc else "moe_route.cpp"),
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=core, compile_time_args=ct, common_runtime_args=crt, config=ttnn.ReaderConfigDescriptor(),
+            defines=[("ROUTE_SKIP", _os.environ.get("ROUTE_SKIP", "0")), ("GRID_X", str(gx))])],
+            cbs=[ttnn.CBDescriptor(total_size=scratch, core_ranges=core, format_descriptors=[
+                ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.uint32, page_size=4096)])],
+            semaphores=sems)
+        ttnn.generic_op(ins, prog)
+        return st, tb, sg, sd
 
     def _gather_old(self, h, src_t, Rm, T):
         """X [Rm, H] tiled = rows src of [h; zero row] (concat + to_layout + embedding)."""

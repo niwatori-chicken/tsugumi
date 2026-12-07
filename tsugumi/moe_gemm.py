@@ -114,18 +114,35 @@ class MoEGemm:
         args took ~0.8 ms of host time a launch (doc/14). gather = (HR, SRC, T): X is rows SRC of the row-major HR
         [T, K] (kernels/moe_gemm_reader.cpp GATH; X is then only a placeholder: pass HR)."""
         import torch
-        nc = len(self.coords)
-        SW = -(-(1 + 4 * self.U) // 16) * 16  # words per core page (64 B multiple)
+        nc, SW = len(self.coords), self.SW
         S = np.zeros((nc, SW), dtype=np.int32)
         S[:, 0] = cnt
         S[:, 1:1 + 4 * self.U] = A.reshape(nc, -1)
         St = ttnn.from_torch(torch.from_numpy(S), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.dev)
+        self.launch(X, W, Y, St, Y2, gather)
+        ttnn.deallocate(St)  # (the commands run in order: a later write to its pages comes after this program)
+        return Y
+
+    @property
+    def SW(self):
+        """Words of a core's schedule page: n units, then (e, r0, nr, n0) per unit (64 B multiple)."""
+        return -(-(1 + 4 * self.U) // 16) * 16
+
+    def max_units(self, Rm, E):
+        """Worst-case units for Rm sorted rows over E experts (every expert's rows chunked by nr_max)."""
+        return (E + -(-(Rm // 32) // self.nr_max)) * (self.Nt // self.NN)
+
+    def launch(self, X, W, Y, St, Y2=None, gather=None):
+        """Run with the schedule St (uint32 [n cores, SW], one page per core; made by the host or on the device by
+        kernels/moe_route.cpp)."""
+        SW = self.SW
+        rm = Y.layout == ttnn.ROW_MAJOR_LAYOUT
         if not hasattr(self, "_sched_cb"):
             g = self.dev.compute_with_storage_grid_size()
             self._gx = g.x
             self._sched_cb = ttnn.CBDescriptor(total_size=SW * 4, core_ranges=self.cores, format_descriptors=[
                 ttnn.CBFormatDescriptor(buffer_index=3, data_format=ttnn.uint32, page_size=SW * 4)])
-        Rt = (gather[1].shape[0] if gather is not None else X.shape[-2] // 32)
+        Rt = (gather[1].shape[-2] if gather is not None else X.shape[-2] // 32)
         acc = lambda t: ttnn.TensorAccessorArgs(t).get_compile_time_args()
         r_ct = [self.Kt, self.Nt, self.NN, self.U, self.wtb, self.RT, int(W.layout == ttnn.ROW_MAJOR_LAYOUT),
                 int(os.environ.get("MOEGEMM_DBG_R", "0")), self.layout, self.dev.dram_grid_size().x]
@@ -151,7 +168,6 @@ class MoEGemm:
         ], cbs=self.cbs + [self._sched_cb] + (self._gath_cbs() if gather is not None else []))
         ins = [X, W, St] + ([gather[1]] if gather is not None else [])
         ttnn.generic_op(ins + [Y] + ([Y2] if Y2 is not None else []), prog)
-        ttnn.deallocate(St)  # (the commands run in order: a later write to its pages comes after this program)
         return Y
 
     def _gath_cbs(self):

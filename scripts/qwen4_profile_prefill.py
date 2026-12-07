@@ -5,6 +5,7 @@ the tail after the last chunk), for picking what to fuse.
       [--layers 8]
   python scripts/qwen4_profile_step.py --summary [--part gr]     (same labels file and summary)
   python scripts/qwen4_profile_prefill.py [T] [P0] --wall [--layers N]   (wall time of the chunk, no profiler)
+  python scripts/qwen4_profile_prefill.py [T] [P0] --wall --cprof   (cProfile of the host side of one chunk)
   python scripts/qwen4_profile_prefill.py [T] [P0] --parts   (no profiler: wall time per part, a device
       synchronization at each part boundary; every layer. The device profiler drops markers even at 4 layers)
 --layers: only the first N layers (default 8: the profiler's buffers overflow on ~40 layers). The profiled chunk runs
@@ -64,6 +65,16 @@ def main():
                 mark("tail")
             return time.perf_counter() - t0
 
+        if "--cprof" in sys.argv:  # host profile of one chunk (where the host spends its time)
+            import cProfile
+            import pstats
+            chunk()
+            pr = cProfile.Profile()
+            pr.enable()
+            chunk()
+            pr.disable()
+            pstats.Stats(pr).sort_stats("tottime").print_stats(18)
+            return
         for _ in range(2):
             w = chunk()
         print(f"T={T} P0={P0} layers={NL or len(eng.layers)}: wall {w * 1e3:.1f} ms ({T / w:.0f} tok/s)", flush=True)
