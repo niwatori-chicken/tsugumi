@@ -50,7 +50,9 @@ try:
         pos[order] = p
         src = np.full(Rm, T, dtype=np.int64)
         src[p] = order // k
-        ok = [np.array_equal(st.reshape(-1), src), np.array_equal(tb[:, :k], pos.reshape(T, k)),
+        wrow = np.zeros(Rm, dtype=np.int64)  # the routing weight of each sorted row (SRC high half)
+        wrow[p] = wb.reshape(-1)[order]
+        ok = [np.array_equal(st.reshape(-1), src | (wrow << 16)), np.array_equal(tb[:, :k], pos.reshape(T, k)),
               np.array_equal(tb[:, k:], wb)]
         for mm, S in ((m.mm_gf, sg), (m.mm_dn, sd)):
             u = mm.units(tiles, toff)

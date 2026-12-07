@@ -141,8 +141,9 @@ void kernel_main() {
                 const uint32_t v = q[j], wj = w[j];
                 const uint32_t p0 = run[v & 0xFFFF]++;
                 const uint32_t p1 = run[v >> 16]++;
-                noc_inline_dw_write(sS.get_noc_addr(p0 >> 5, (p0 & 31) * 4), tg);
-                noc_inline_dw_write(sS.get_noc_addr(p1 >> 5, (p1 & 31) * 4), tg);
+                // SRC word: token, routing weight (bf16) in the high half (moe_gemm WSCALE)
+                noc_inline_dw_write(sS.get_noc_addr(p0 >> 5, (p0 & 31) * 4), tg | (wj << 16));
+                noc_inline_dw_write(sS.get_noc_addr(p1 >> 5, (p1 & 31) * 4), tg | (wj & 0xFFFF0000));
                 row[2 * j] = p0;
                 row[2 * j + 1] = p1;
                 row[K + 2 * j] = wj & 0xFFFF;

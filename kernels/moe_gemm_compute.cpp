@@ -14,6 +14,9 @@
 #ifndef GATH
 #define GATH 0
 #endif
+#ifndef WSCALE
+#define WSCALE 0  // FUSE + GATH: silu(gate) * up times the row's routing weight (tile in CB 7 per row tile)
+#endif
 #include "api/compute/cb_api.h"
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/matmul.h"
@@ -22,6 +25,7 @@
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/tilize.h"
+#include "api/compute/tile_move_copy.h"
 
 void kernel_main() {
     constexpr uint32_t Kt = get_compile_time_arg_val(0);
@@ -52,6 +56,9 @@ void kernel_main() {
         for (uint32_t g = 0; g < nr; g += RT) {
 #if GATH  // the row tile's rows (CB 6, row-major) -> tiles in c_X (moe_gemm_reader.cpp)
             cb_wait_front(6, Kt);
+#if WSCALE
+            cb_wait_front(7, 1);
+#endif
             cb_reserve_back(c_X, Kt);
             reconfig_data_format_srca(c_W, 6);  // unpack bf16 rows (srcA was set up for the bfp4 W)
             tilize_init(6, Kt, c_X);
@@ -76,6 +83,15 @@ void kernel_main() {
                 mul_binary_tile_init();
                 mul_binary_tile(0, 2, 0);
                 mul_binary_tile(1, 3, 1);
+#if WSCALE
+                reconfig_data_format_srca(c_W, 7);
+                copy_tile_to_dst_init_short(7);
+                copy_tile(7, 0, 2);
+                mul_binary_tile_init();
+                mul_binary_tile(0, 2, 0);
+                mul_binary_tile(1, 2, 1);
+                reconfig_data_format_srca(7, c_W);
+#endif
                 tile_regs_commit();
                 tile_regs_wait();
                 cb_reserve_back(c_OUT, 2);
@@ -100,6 +116,9 @@ void kernel_main() {
                 tile_regs_release();
             }
             cb_pop_front(c_X, RT * Kt);
+#if WSCALE
+            cb_pop_front(7, 1);
+#endif
         }
         cb_pop_front(c_W, Kt * NN);
     }

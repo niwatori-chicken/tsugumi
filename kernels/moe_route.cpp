@@ -2,7 +2,8 @@
 // after the top-k (readback + numpy + uploads: the device sat idle ~0.65 ms a layer, doc/14). One core (BRISC).
 // In: IDX top-k indices [T, K] (uint16, TILE), WS routing weights [T, K] (bf16, TILE; softmax over the top k).
 // Out (row-major uint32):
-//   SRC [Rm/32, 32]: the token of each sorted row (T: a zero row), rows of expert e from row tile toff[e]
+//   SRC [Rm/32, 32]: the token of each sorted row (T: a zero row) in the low 16 bits, its routing weight (bf16) in
+//        the high 16 (0 for a zero row); rows of expert e from row tile toff[e]
 //   TBL [T, 2K]: the row of entry (t, j), then the bf16 bits of its weight (moe_pf_comb_*.cpp)
 //   SG / SD [NC, SW]: the gate/up and down GEMM schedules (moe_gemm_*.cpp SCHED: n units, then (e, r0, nr, n0))
 // Same result as the host (_routed_c): ranks within an expert in entry order (a stable sort), units (e, chunk,
@@ -102,8 +103,8 @@ void kernel_main() {
             const uint32_t v = q[j], wj = w[j];
             const uint32_t p0 = run[v & 0xFFFF]++;
             const uint32_t p1 = run[v >> 16]++;
-            src[p0] = t;
-            src[p1] = t;
+            src[p0] = t | (wj << 16);  // the routing weight (bf16) in the high half (moe_gemm WSCALE)
+            src[p1] = t | (wj & 0xFFFF0000);
             row[2 * j] = p0;
             row[2 * j + 1] = p1;
             row[K + 2 * j] = wj & 0xFFFF;

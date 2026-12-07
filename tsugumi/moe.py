@@ -317,7 +317,8 @@ class MoEDecode:
         extra = overlap() if overlap is not None else None
         tick("enqueue shared")
         a2 = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, Rm, I]), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.dev, _DRAM)
-        self.mm_gf.launch(hr, self.w_gu, a2, sg, gather=(hr, st, T))  # gather + gate/up + silu * up
+        ws_ = env("MOE_PF_WS", "1") == "1"  # routing weights applied in the gate/up GEMM: combine just sums
+        self.mm_gf.launch(hr, self.w_gu, a2, sg, gather=(hr, st, T), wscale=ws_)  # gather + gate/up + silu * up
         for t in (hr, st, sg):
             ttnn.deallocate(t)
         tick("gemm gu")
@@ -327,10 +328,15 @@ class MoEDecode:
         ttnn.deallocate(a2)
         ttnn.deallocate(sd)
         tick("gemm dn")
-        out = self._pf_combine(Y, tb, T)
+        # the shared expert's output added in the combine (TSUGUMI_MOE_PF_CTILE, default 1: tilized in the kernel)
+        ctile = env("MOE_PF_CTILE", "1") == "1"
+        out = self._pf_combine(Y, tb, T, now=ws_, add=extra if ctile else None, tiled=ctile)
         ttnn.deallocate(Y)
         ttnn.deallocate(tb)
         tick("combine")
+        if ctile and extra is not None:
+            ttnn.deallocate(extra)
+            extra = None  # (in out)
         return (out, extra) if overlap is not None else out
 
     def _pf_route(self, idx, ws, T, Rm):
@@ -425,25 +431,29 @@ class MoEDecode:
         ttnn.generic_op([HR, SRC, X], prog)
         return X
 
-    def _pf_combine(self, Y, TBL, T):
+    def _pf_combine(self, Y, TBL, T, now=False, add=None, tiled=False):
         """out [1,1,T,H] TILE = sum_j w[t, j] * Y[pos[t, j]] (kernels/moe_pf_comb_*.cpp): Y row-major [Rm, H], TBL
-        row-major uint32 [T, 2k] (pos, then bf16 weight bits)."""
+        row-major uint32 [T, 2k] (pos, then bf16 weight bits). now: Y rows already weighted (the weights unused).
+        tiled: the kernel tilizes its blocks (no tilize op); add (tiled): + add [1,1,T,H] TILE (the shared expert)."""
+        assert add is None or tiled
         import os as _os
         H, k = self.H, self.k
-        CW = int(_os.environ.get("PFC_CW", "256"))  # columns of a block (rows read as CW*2 bytes)
+        CW = int(_os.environ.get("PFC_CW", "512"))  # columns of a block (rows read as CW*2 bytes; 256: 431 -> 387 us)
         PT = CW // 32  # 2 KB pseudo-tiles of a slot's [32, CW] block (a multiple of 4)
         TT, NB = T // 32, H // CW
         g = self.dev.compute_with_storage_grid_size()
         cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(g.x - 1, g.y - 1))])
         nc = min(g.x * g.y, TT * NB)
-        O = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, T, H]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, self.dev,
-                                           _DRAM)
+        O = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, T, H]), ttnn.bfloat16,
+                                           ttnn.TILE_LAYOUT if tiled else ttnn.ROW_MAJOR_LAYOUT, self.dev, _DRAM)
         acc = lambda t: ttnn.TensorAccessorArgs(t).get_compile_time_args()
         kd = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "..", "kernels")
         kern = lambda src, ct, rt, cfg: ttnn.KernelDescriptor(
             kernel_source=_os.path.join(kd, src), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=cores, compile_time_args=ct, common_runtime_args=rt,
-            defines=[("GRID_X", str(g.x)), ("PFC_DBG", _os.environ.get("PFC_DBG", "0"))],
+            defines=[("GRID_X", str(g.x)), ("PFC_DBG", _os.environ.get("PFC_DBG", "0")),
+                     ("PFC_NOW", "1" if now else "0"), ("PFC_TILE", "1" if tiled else "0"),
+                     ("PFC_ADD", "1" if add is not None else "0")],
             config=cfg)
         cb = lambda i, n, dt, ps: ttnn.CBDescriptor(total_size=n * ps, core_ranges=cores, format_descriptors=[
             ttnn.CBFormatDescriptor(buffer_index=i, data_format=dt, page_size=ps)])
@@ -452,15 +462,19 @@ class MoEDecode:
         ck.fp32_dest_acc_en = True
         ck.math_approx_mode = False
         prog = ttnn.ProgramDescriptor(kernels=[
-            kern("moe_pf_comb_reader.cpp", [TT, NB, k, nc, 2 * CW] + acc(Y) + acc(TBL), [Y.buffer_address(),
-                                                                                  TBL.buffer_address()],
+            kern("moe_pf_comb_reader.cpp", [TT, NB, k, nc, 2 * CW] + acc(Y) + acc(TBL) + (acc(add) if add else []),
+                 [Y.buffer_address(), TBL.buffer_address()] + ([add.buffer_address()] if add else []),
                  ttnn.ReaderConfigDescriptor()),
             kern("moe_pf_comb_writer.cpp", [TT, NB, nc, 2 * CW] + acc(O), [O.buffer_address()], ttnn.WriterConfigDescriptor()),
             kern("moe_pf_comb_compute.cpp", [TT, NB, k, nc, PT], [], ck)],
             cbs=[cb(0, 2 * PT * k, ttnn.bfloat16, 2048), cb(1, PT * k, ttnn.bfloat16, 2048),
                  cb(2, 2 * PT, ttnn.bfloat16, 2048),
-                 cb(5, 32, ttnn.uint32, 8 * k)])  # table rows of 32 tokens
-        ttnn.generic_op([Y, TBL, O], prog)
+                 cb(5, 32, ttnn.uint32, 8 * k)] +  # table rows of 32 tokens
+            ([cb(3, PT, ttnn.bfloat16, 2048)] if tiled else []) +  # the summed row-major block
+            ([cb(4, 2 * PT, ttnn.bfloat16, 2048), cb(6, PT, ttnn.bfloat16, 2048)] if add else []))
+        ttnn.generic_op([Y, TBL] + ([add] if add else []) + [O], prog)
+        if tiled:
+            return O
         out = ttnn.to_layout(O, ttnn.TILE_LAYOUT, memory_config=_DRAM)
         ttnn.deallocate(O)
         return out
@@ -609,6 +623,8 @@ class MoEDecode:
 
             rr, out = self._routed_c(h, logits, overlap=shared)
             ttnn.deallocate(logits)
+            if out is None:  # the shared expert was added in the combine
+                return rr
             o2 = ttnn.add(out, rr, memory_config=_DRAM)
             ttnn.deallocate(out)
             ttnn.deallocate(rr)

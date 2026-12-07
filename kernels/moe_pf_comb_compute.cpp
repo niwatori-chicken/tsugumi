@@ -9,6 +9,16 @@
 #include "api/compute/cb_api.h"
 #include "api/compute/eltwise_binary.h"
 #include "api/compute/pack.h"
+#include "api/compute/tilize.h"
+#ifndef PFC_TILE
+#define PFC_TILE 0  // 1: the summed [32, CW] block (CB 3) tilized in place (CB 6, or out if no add); PFC_ADD: + S (CB 4)
+#endif
+#ifndef PFC_ADD
+#define PFC_ADD 0
+#endif
+#ifndef PFC_NOW
+#define PFC_NOW 0  // weight blocks of 1.0, pushed once (moe_pf_comb_reader.cpp)
+#endif
 
 void kernel_main() {
     constexpr uint32_t GX = GRID_X;
@@ -27,7 +37,7 @@ void kernel_main() {
     uint32_t tprev = 0xFFFFFFFF;
     for (uint32_t q = c * N / NC; q < (c + 1) * N / NC; ++q) {
         const uint32_t tt = q / NB;
-        if (tt != tprev) {
+        if (tt != tprev && !(PFC_NOW && tprev != 0xFFFFFFFF)) {
             if (tprev != 0xFFFFFFFF) {
                 cb_pop_front(c_W, KS * PT);
             }
@@ -35,7 +45,8 @@ void kernel_main() {
             tprev = tt;
         }
         cb_wait_front(c_G, KS * PT);
-        cb_reserve_back(c_O, PT);
+        constexpr uint32_t c_S = PFC_TILE ? 3 : c_O;  // the summed row-major block
+        cb_reserve_back(c_S, PT);
         for (uint32_t p0 = 0; p0 < PT; p0 += 4) {  // 4 fp32 dst tiles at a time
             tile_regs_acquire();
             mul_tiles_init(c_G, c_W);
@@ -48,12 +59,43 @@ void kernel_main() {
             tile_regs_commit();
             tile_regs_wait();
             for (uint32_t p = 0; p < 4; ++p) {
+                pack_tile(p, c_S);
+            }
+            tile_regs_release();
+        }
+        cb_push_back(c_S, PT);
+        cb_pop_front(c_G, KS * PT);
+#if PFC_TILE
+        constexpr uint32_t c_TL = PFC_ADD ? 6 : c_O;
+        cb_wait_front(3, PT);
+        cb_reserve_back(c_TL, PT);
+        tilize_init(3, PT, c_TL);
+        tilize_block(3, PT, c_TL);
+        tilize_uninit(3, c_TL);
+        cb_push_back(c_TL, PT);
+        cb_pop_front(3, PT);
+#if PFC_ADD
+        cb_wait_front(6, PT);
+        cb_wait_front(4, PT);
+        cb_reserve_back(c_O, PT);
+        add_tiles_init(6, 4);
+        for (uint32_t p0 = 0; p0 < PT; p0 += 4) {
+            tile_regs_acquire();
+            for (uint32_t p = 0; p < 4; ++p) {
+                add_tiles(6, 4, p0 + p, p0 + p, p);
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t p = 0; p < 4; ++p) {
                 pack_tile(p, c_O);
             }
             tile_regs_release();
         }
         cb_push_back(c_O, PT);
-        cb_pop_front(c_G, KS * PT);
+        cb_pop_front(6, PT);
+        cb_pop_front(4, PT);
+#endif
+#endif
     }
     if (tprev != 0xFFFFFFFF) {
         cb_pop_front(c_W, KS * PT);

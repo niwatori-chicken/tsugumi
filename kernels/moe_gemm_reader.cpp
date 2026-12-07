@@ -14,7 +14,9 @@
 // GATH=1 (SCHED, RT = 1): X is not a tensor: row r of row tile rt is h[SRC[rt][r]] (SRC[rt][r] >= GATH_T: zero), read
 // as whole rows (Kt * 64 B) from the row-major h into CB 6 ([32, Kt*32] row-major; the compute tilizes it into CB 0).
 // common RT 4, 5: addr HR (row-major [GATH_T, Kt*32], page = row), addr SRC (row-major uint32 [Rt, 32]); accessors
-// HR, SRC after S. Replaces the gather kernel (writing and reading X: ~0.6 ms a layer, doc/14).
+// HR, SRC after S. Replaces the gather kernel (writing and reading X: ~0.6 ms a layer, doc/14). The token is the low
+// 16 bits of a SRC word; WSCALE=1: the high 16 bits are the row's routing weight (bf16, moe_route*.cpp), put in a
+// tile of CB 7 (every element of row r = w_r) per row tile for the compute to scale silu(gate) * up.
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
@@ -26,6 +28,9 @@
 #endif
 #ifndef GATH
 #define GATH 0
+#endif
+#ifndef WSCALE
+#define WSCALE 0
 #endif
 
 void kernel_main() {
@@ -122,10 +127,27 @@ void kernel_main() {
         for (uint32_t g = 0; g < nr; ++g) {
             noc_async_read(sSR.get_noc_addr(r0 + g), srcb, 128);
             noc.async_read_barrier();
+#if WSCALE
+            {
+                CircularBuffer cwt(7);
+                cwt.reserve_back(1);
+                volatile tt_l1_ptr uint32_t* wt = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cwt.get_write_ptr());
+                for (uint32_t r = 0; r < 32; ++r) {  // row r: row r % 16 of faces 2 (r / 16) and 2 (r / 16) + 1
+                    const uint32_t b = SRCV[r] >> 16;
+                    const uint32_t v = b | (b << 16);
+                    volatile tt_l1_ptr uint32_t* f = wt + (r >> 4) * 256 + (r & 15) * 8;
+                    for (uint32_t i = 0; i < 8; ++i) {
+                        f[i] = v;
+                        f[128 + i] = v;
+                    }
+                }
+                cwt.push_back(1);
+            }
+#endif
             cxr.reserve_back(Kt);
             const uint32_t l1 = cxr.get_write_ptr();
             for (uint32_t r = 0; r < 32; ++r) {
-                const uint32_t sr = SRCV[r];
+                const uint32_t sr = SRCV[r] & 0xFFFF;
                 if (sr >= GATH_T) {
                     volatile tt_l1_ptr uint32_t* z = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(l1 + r * Kt * 64);
                     for (uint32_t i = 0; i < Kt * 16; ++i) z[i] = 0;

@@ -132,9 +132,11 @@ class MoEGemm:
         """Worst-case units for Rm sorted rows over E experts (every expert's rows chunked by nr_max)."""
         return (E + -(-(Rm // 32) // self.nr_max)) * (self.Nt // self.NN)
 
-    def launch(self, X, W, Y, St, Y2=None, gather=None):
+    def launch(self, X, W, Y, St, Y2=None, gather=None, wscale=False):
         """Run with the schedule St (uint32 [n cores, SW], one page per core; made by the host or on the device by
-        kernels/moe_route.cpp)."""
+        kernels/moe_route.cpp). wscale (fuse + gather): scale each row by the routing weight in its SRC word's high
+        half (kernels/moe_gemm_*.cpp WSCALE)."""
+        assert not wscale or (self.fuse and gather is not None)
         SW = self.SW
         rm = Y.layout == ttnn.ROW_MAJOR_LAYOUT
         if not hasattr(self, "_sched_cb"):
@@ -153,7 +155,7 @@ class MoEGemm:
                 self.U] + acc(Y) + acc(Y2 if Y2 is not None else Y)
         defs = [("ROWMAJ", "1" if rm else "0"), ("SCHED", "1"), ("SW", str(SW)), ("GRID_X", str(self._gx)),
                 ("FUSE", "1" if self.fuse else "0"), ("GATH", "1" if gather is not None else "0"),
-                ("GATH_T", str(gather[2] if gather is not None else 0))]
+                ("GATH_T", str(gather[2] if gather is not None else 0)), ("WSCALE", "1" if wscale else "0")]
         K = lambda src, cta, crt, cfg: ttnn.KernelDescriptor(
             kernel_source=os.path.join(KDIR, src), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=self.cores, compile_time_args=cta, common_runtime_args=crt, config=cfg, defines=defs)
@@ -165,13 +167,15 @@ class MoEGemm:
             K("moe_gemm_writer.cpp", w_ct, [Y.buffer_address(), ay2], ttnn.WriterConfigDescriptor()),
             K("moe_gemm_compute.cpp", [self.Kt, self.NN, self.CT, self.RT, int(os.environ.get("MOEGEMM_SKIP", "0"))],
               [], self.ck),
-        ], cbs=self.cbs + [self._sched_cb] + (self._gath_cbs() if gather is not None else []))
+        ], cbs=self.cbs + [self._sched_cb] + (self._gath_cbs(wscale) if gather is not None else []))
         ins = [X, W, St] + ([gather[1]] if gather is not None else [])
         ttnn.generic_op(ins + [Y] + ([Y2] if Y2 is not None else []), prog)
         return Y
 
-    def _gath_cbs(self):
-        """GATH: CB 4 a row tile's sources (32 words), CB 6 its rows ([32, Kt*32] row-major, Kt pages)."""
+    def _gath_cbs(self, wscale=False):
+        """GATH: CB 4 a row tile's sources (32 words), CB 6 its rows ([32, Kt*32] row-major, Kt pages); WSCALE: CB 7
+        the row weights (one bf16 tile per row tile)."""
         mk = lambda i, n, dt, ps: ttnn.CBDescriptor(total_size=n * ps, core_ranges=self.cores, format_descriptors=[
             ttnn.CBFormatDescriptor(buffer_index=i, data_format=dt, page_size=ps)])
-        return [mk(4, 1, ttnn.uint32, 128), mk(6, self.Kt, ttnn.bfloat16, 2048)]
+        return [mk(4, 1, ttnn.uint32, 128), mk(6, self.Kt, ttnn.bfloat16, 2048)] + \
+            ([mk(7, 2, ttnn.bfloat16, 2048)] if wscale else [])

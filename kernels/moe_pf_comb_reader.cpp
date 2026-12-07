@@ -13,6 +13,12 @@
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/circular_buffer.h"
 #include "api/tensor/noc_traits.h"
+#ifndef PFC_ADD
+#define PFC_ADD 0  // 1 (with PFC_TILE): also read the PT tiles of S (TILE [T, H], accessor after TBL, common RT 2)
+#endif
+#ifndef PFC_NOW
+#define PFC_NOW 0  // 1: the rows are already weighted (moe_gemm WSCALE): weight blocks of 1.0, built once
+#endif
 
 void kernel_main() {
     constexpr uint32_t GX = GRID_X;
@@ -26,6 +32,11 @@ void kernel_main() {
     constexpr auto aT = TensorAccessorArgs<aY.next_compile_time_args_offset()>();
     const auto sY = TensorAccessor(aY, get_common_arg_val<uint32_t>(0));
     const auto sT = TensorAccessor(aT, get_common_arg_val<uint32_t>(1));
+#if PFC_ADD
+    constexpr auto aA = TensorAccessorArgs<aT.next_compile_time_args_offset()>();
+    const auto sA = TensorAccessor(aA, get_common_arg_val<uint32_t>(2));
+    CircularBuffer ca(4);
+#endif
     constexpr uint32_t N = TT * NB;
     const uint32_t c = get_absolute_logical_y() * GX + get_absolute_logical_x();
     if (c >= NC) {
@@ -42,11 +53,15 @@ void kernel_main() {
                 noc_async_read(sT.get_noc_addr(tt * 32 + r), tb + r * 8 * KS, 8 * KS);
             }
             noc_async_read_barrier();
+            if (PFC_NOW && tprev != 0xFFFFFFFF) {
+                tprev = tt;
+                goto rows;
+            }
             cw.reserve_back(KS * PT);  // the compute released the previous row tile's blocks
             volatile uint32_t* w = reinterpret_cast<volatile uint32_t*>(cw.get_write_ptr());
             for (uint32_t j = 0; j < ((PFC_DBG & 2) ? 0 : KS); ++j) {
                 for (uint32_t r = 0; r < 32; ++r) {
-                    const uint32_t b = tbl[r * 2 * KS + KS + j] & 0xFFFF;
+                    const uint32_t b = PFC_NOW ? 0x3F80 : tbl[r * 2 * KS + KS + j] & 0xFFFF;
                     const uint32_t v = b | (b << 16);
                     volatile uint32_t* row = w + j * PT * 512 + r * (CWB / 4);  // block j: PT * 2 KB
                     for (uint32_t i = 0; i < CWB / 4; ++i) {
@@ -57,6 +72,7 @@ void kernel_main() {
             cw.push_back(KS * PT);
             tprev = tt;
         }
+    rows:
         cg.reserve_back(KS * PT);
         const uint32_t l1 = cg.get_write_ptr();
         for (uint32_t j = 0; j < ((PFC_DBG & 4) ? 0 : KS); ++j) {
@@ -64,7 +80,16 @@ void kernel_main() {
                 noc_async_read(sY.get_noc_addr(tbl[r * 2 * KS + j], nb * CWB), l1 + j * PT * 2048 + r * CWB, CWB);
             }
         }
+#if PFC_ADD
+        ca.reserve_back(PT);
+        for (uint32_t i = 0; i < PT; ++i) {
+            noc_async_read(sA.get_noc_addr(tt * NB * PT + nb * PT + i), ca.get_write_ptr() + i * 2048, 2048);
+        }
+#endif
         noc_async_read_barrier();
         cg.push_back(KS * PT);
+#if PFC_ADD
+        ca.push_back(PT);
+#endif
     }
 }
