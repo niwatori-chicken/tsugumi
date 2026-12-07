@@ -402,7 +402,8 @@ class Qwen4LargePrefill(LargePrefill):
         ttnn.deallocate(q)
         if idx is not None:
             ttnn.deallocate(idx)
-        o = ttnn.experimental.nlp_concat_heads(o, memory_config=DRAM)  # [1,1,T,NH*HD]
+        if o.shape[1] != 1:
+            o = ttnn.experimental.nlp_concat_heads(o, memory_config=DRAM)  # [1,1,T,NH*HD]
         o = ttnn.multiply(o, ttnn.sigmoid(gate, memory_config=DRAM), memory_config=DRAM)
         ttnn.deallocate(gate)
         out = self._mm(o, A.wo, n=self.eng.H)

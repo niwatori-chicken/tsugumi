@@ -112,7 +112,7 @@ class QSAAttention(GQAAttention):
 
     def _sel_cfg(self):
         """Membership bytes per block (1 bit per query of a unit) and the window size in bytes."""
-        Q = 32 if self.qmode == 1 else self.T
+        Q = {1: 32, 2: 4}.get(self.qmode, self.T)
         mb = 1 if Q <= 8 else 4
         # L1 is shared with the traces' buffers (decode: L1 activations; prefill: the traces' kept L1 outputs):
         # T <= 8 decode: 16 KB (64K tokens per window, + the union list 8-16 KB); T = 32 decode: 8 KB (8K tokens,
@@ -151,14 +151,19 @@ class QSAAttention(GQAAttention):
     def _init_prefill(self, dev, T, NH, NKV, HD, block_size, chunk_tiles, nblocks, fidelity):
         self.dev, self.T, self.NH, self.NKV, self.HD, self.BS = dev, T, NH, NKV, HD, block_size
         self.GH, self.HDT, self.CT, self.S = NH // NKV, HD // 32, chunk_tiles, 1
-        self.RT = self.GH
-        self.qmode = 1
+        # selection: units of 4 queries (4 x 8 heads = one row tile, QMODE 2): the union of 4 queries' blocks is ~1.5x
+        # one query's, of 32 queries' ~3x (doc/14); dense: units of 32 queries (QMODE 1)
+        self.q4 = self.sel and self.GH == 8 and os.environ.get("QSA_PF_Q4", "1") == "1"
+        self.RT = 1 if self.q4 else self.GH
+        self.qmode = 2 if self.q4 else 1
         self.posb = 32
         self.ptb = ((nblocks * 4 + 31) // 32) * 32
         grid = dev.compute_with_storage_grid_size()
         self.grid = grid
         self.m_ccfg = self._ccfg(fidelity)
-        self.out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, NH, T, HD]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev,
+        # QMODE 2 writes the heads concatenated, [1, 1, T, NH * HD] (no nlp_concat_heads)
+        shape = [1, 1, T, NH * HD] if self.q4 else [1, NH, T, HD]
+        self.out = ttnn.allocate_tensor_on_device(ttnn.Shape(shape), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev,
                                                   ttnn.DRAM_MEMORY_CONFIG)
         sc = torch.zeros(32, 32)
         sc[0, :] = 1.0
@@ -182,14 +187,18 @@ class QSAAttention(GQAAttention):
         """Units (g, qt) longest first onto the least loaded core (work ~ keys = p0 + 32 qt + 32)."""
         if self._plan_p0 == p0:
             return
-        TT, NKV = self.T // 32, self.NKV
+        NKV = self.NKV
         ncore = self.grid.x * self.grid.y
-        units = sorted(((g, qt) for g in range(NKV) for qt in range(TT)), key=lambda u: -u[1])
+        Q = 4 if self.q4 else 32
+        NQ = self.T // Q
+        # work ~ keys: dense p0 + Q (qt + 1); q4 (selection): the union, ~min(keys, ~3K) + a fixed cost
+        cost = (lambda qt: min(p0 + Q * qt + Q, 3200) + 512) if self.q4 else (lambda qt: p0 + Q * qt + Q)
+        units = sorted(((g, qt) for g in range(NKV) for qt in range(NQ)), key=lambda u: -cost(u[1]))
         load = [0] * min(ncore, len(units))
         lists = [[] for _ in load]
         for g, qt in units:
             c = min(range(len(load)), key=lambda i: load[i])
-            load[c] += p0 + 32 * qt + 32
+            load[c] += cost(qt)
             lists[c].append((g, qt))
         self.p_coords = [(i % self.grid.x, i // self.grid.x) for i in range(len(lists))]
         self.p_units = lists
@@ -252,7 +261,8 @@ class QSAAttention(GQAAttention):
         self._plan(p0)
         T, RT, CT, HDT, NKV = self.T, self.RT, self.CT, self.HDT, self.NKV
         ins, r_ct, addrs = self._reader_args(q, kc, vc, pos, pt, idx, 1)
-        w_ct = [RT, HDT, NKV, 1, self.GH, T // 32] + ttnn.TensorAccessorArgs(self.out).get_compile_time_args()
+        w_ct = [RT, HDT, NKV, 2 if self.q4 else 1, self.GH, T // 32] + \
+            ttnn.TensorAccessorArgs(self.out).get_compile_time_args()
         oa = self.out.buffer_address()
         flat = lambda us: [x for g, qt in us for x in (g, 0, qt)]
         mc = _cores(self.p_coords)
@@ -367,6 +377,8 @@ class Qwen4Attn(AttnDecode):
         """idx: the top-512 ids of the chunk's rows (Indexer.prefill), None: dense."""
         T = q.shape[2]
         sel = idx is not None
-        a = self._shared("aps" if sel else "ap", T, lambda: QSAAttention(
+        kind = ("aps4" if os.environ.get("QSA_PF_Q4", "1") == "1" else "aps") if sel else "ap"
+        a = self._shared(kind, T, lambda: QSAAttention(
             self.dev, T, NH=self.NH, NKV=self.NKV, HD=self.HD, nblocks=self.nb, prefill=True, sel=sel))
-        return a(q, self.kp, self.vp, start_t, pt, idx=idx, p0=p0)  # [1, NH, T, HD] (the shared instance's buffer)
+        # [1, NH, T, HD], or with the 4-query units [1, 1, T, NH * HD] (the shared instance's buffer)
+        return a(q, self.kp, self.vp, start_t, pt, idx=idx, p0=p0)

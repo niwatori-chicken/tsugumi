@@ -3,6 +3,8 @@
 // Q rows of the group are folded: row r = h' * T + t (QMODE 0) or tile r = head h' of the group (QMODE 1).
 //   Q   : pre-scaled by 1/sqrt(HD).  QMODE 0: [1, T, NH(pad 32), HD] bf16 TILE (page t*HDT + d), gathered here;
 //         QMODE 1: [1, NH, T, HD] (page (h * TT + qt) * HDT + d, TT = T / 32), query tile qt = tokens qt*32..
+//         QMODE 2 (prefill, 4 queries per unit, GH = 8): Q as QMODE 1; the unit qt = tokens 4qt..4qt+3, one row
+//         tile: row r = h' * 4 + t, read as 128 B face-row runs (4 rows of a face)
 //   SC  : bf16 tile, ones in row 0 of each face (reduce scaler);  CF : 2 fp32 tiles (-1e30, 0)
 //   Kc/Vc : uint8 row-major FP8 e4m3 caches, page = 4 tokens (one block) x HD of one kv head (q4kv_write.cpp):
 //           page of (block b, g) = (PT[4b / BS] * NKV + g) * (BS / 4) + (4b % BS) / 4
@@ -85,8 +87,9 @@ void kernel_main() {
     constexpr uint32_t C = CT * 32;
     constexpr uint32_t SPC = CT * 8;  // blocks per chunk
     constexpr uint32_t TT = T / 32;
-    constexpr uint32_t MT = QMODE == 1 ? CT : RT * CT;  // mask tiles per chunk
-    constexpr uint32_t Q = QMODE == 1 ? 32 : T;        // queries per unit
+    constexpr uint32_t MT = QMODE == 0 ? RT * CT : CT;  // mask tiles per chunk
+    constexpr uint32_t Q = QMODE == 1 ? 32 : (QMODE == 2 ? 4 : T);  // queries per unit
+    static_assert(QMODE != 2 || (RT == 1 && GH == 8), "QMODE 2: one row tile of 4 queries x 8 heads");
     constexpr uint32_t W = MEMB / MB;                   // blocks per membership window
     Noc noc;
 
@@ -139,6 +142,8 @@ void kernel_main() {
     auto row_query = [&](uint32_t rt, uint32_t rr) -> int32_t {
         if constexpr (QMODE == 1) {
             return (int32_t)rr;
+        } else if constexpr (QMODE == 2) {
+            return (int32_t)(rr & 3);
         } else {
             const uint32_t r = rt * 32 + rr;
             return r < GH * T ? (int32_t)(r % T) : -1;
@@ -149,7 +154,7 @@ void kernel_main() {
         const uint32_t g = get_arg_val<uint32_t>(10 + 3 * u);
         const uint32_t s = get_arg_val<uint32_t>(11 + 3 * u);
         const uint32_t qt = get_arg_val<uint32_t>(12 + 3 * u);
-        const uint32_t q0 = QMODE == 1 ? qt * 32 : 0;  // first query (row of IDX / position offset) of the unit
+        const uint32_t q0 = QMODE == 1 ? qt * 32 : (QMODE == 2 ? qt * 4 : 0);  // first query (IDX row / position) of the unit
         const uint32_t Pq = P0 + q0;                    // position of the unit's first query
         uint32_t c0, c1;
         // ---- SEL: the union of the queries' blocks ----
@@ -234,7 +239,7 @@ void kernel_main() {
             c0 = s * base_n + (s < rem ? s : rem);
             c1 = c0 + base_n + (s < rem ? 1 : 0);
         } else {
-            const uint32_t N = QMODE == 1 ? Pq + 32 : P0 + T;
+            const uint32_t N = QMODE == 0 ? P0 + T : Pq + Q;
             const uint32_t nch = (N + C - 1) / C;
             const uint32_t base_n = nch / S, rem = nch % S;
             c0 = s * base_n + (s < rem ? s : rem);
@@ -256,6 +261,20 @@ void kernel_main() {
                     for (uint32_t d = 0; d < HDT; ++d) {
                         noc.async_read(sQ, cq, TB, {.page_id = ((g * GH + r) * TT + qt) * HDT + d},
                                        {.offset_bytes = (r * HDT + d) * TB});
+                    }
+                }
+                noc.async_read_barrier();
+            } else if constexpr (QMODE == 2) {
+                const uint32_t qbase = cq.get_write_ptr();
+                const uint32_t qtile = q0 / 32, so = (q0 & 15) * 32;  // 4 rows of a face: 128 B at row q0 % 16
+                const uint32_t sf = ((q0 & 31) >> 4) * 2;
+                for (uint32_t h = 0; h < GH; ++h) {
+                    for (uint32_t d = 0; d < HDT; ++d) {
+                        const uint32_t page = ((g * GH + h) * TT + qtile) * HDT + d;
+                        for (uint32_t f = 0; f < 2; ++f) {
+                            noc_async_read(sQ.get_noc_addr(page, (sf + f) * 512 + so),
+                                           qbase + d * TB + ((h >> 2) * 2 + f) * 512 + (h & 3) * 128, 128);
+                        }
                     }
                 }
                 noc.async_read_barrier();

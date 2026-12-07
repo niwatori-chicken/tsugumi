@@ -776,10 +776,10 @@ class Qwen35Engine:
         chunks' TOPK candidates. `logits` is then the stacked [1, chunks, 32, V/chunks] tensor. With
         TSUGUMI_FULL_LOGITS=1 (evaluation scripts that read the logits): one top-k over the concatenated logits."""
         D = ttnn.DRAM_MEMORY_CONFIG
-        if rows is not None and not self.full_logits and len(outs) > 1:
+        if rows is not None and len(outs) > 1:
             # T-row step: outs are the unsliced L1 chunk outputs (_lm_head_rows(.., raw=True)); top-k over the packed
-            # valid rows (lm_pack), topk_to_host merges the virtual chunks
-            pk = self._lm_pack(outs, rows)
+            # valid rows (lm_pack), topk_to_host merges the virtual chunks. FULL_LOGITS: the sliced chunks
+            pk = None if self.full_logits else self._lm_pack(outs, rows)
             if pk is not None:
                 Y, meta = pk
                 for o in outs:

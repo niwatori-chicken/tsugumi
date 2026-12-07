@@ -276,15 +276,36 @@ class Indexer:
         if not select:
             ttnn.deallocate(y)
             return None
-        q = ttnn.typecast(ttnn.slice(y, (0, 0, 0, 0), (1, 1, T, NIH * IHD), memory_config=_DRAM), ttnn.float32)
+        # q as [T*4, 128] rows (head h of token t: row 4t + h) for the norm and RoPE: [1, T, 4, 128] tiles pad every
+        # token's 4 heads to 32 rows (8x the work: ~5.7 ms a layer at T=2048, doc/14); the score kernel's layout once
+        # at the end
+        qs = ttnn.slice(y, (0, 0, 0, 0), (1, 1, T, NIH * IHD), memory_config=_DRAM)
         ttnn.deallocate(y)
-        q = ttnn.reshape(q, (1, T, NIH, IHD), memory_config=_DRAM)
+        if os.environ.get("QWEN4_IDX_Q_PAD") == "1":  # the old layout (A/B checks)
+            q = ttnn.reshape(ttnn.typecast(qs, ttnn.float32), (1, T, NIH, IHD), memory_config=_DRAM)
+            qn = self._norm(q, self.q_norm_s, _DRAM)
+            c4, s4 = (ttnn.reshape(t, (1, T, NIH, IHD), memory_config=_DRAM) for t in (qcos, qsin))
+            qf = self._rope(qn, c4, s4, _DRAM)
+            qr = ttnn.typecast(qf, ttnn.bfloat16)
+            for t in (qs, q, qn, c4, s4, qf):
+                ttnn.deallocate(t)
+            return self._prefill_score(qr, T, pos, start_t, pt)
+        q4 = ttnn.reshape(qs, (1, 1, T * NIH, IHD), memory_config=_DRAM)
+        q = ttnn.typecast(q4, ttnn.float32)
+        ttnn.deallocate(q4)
         qn = self._norm(q, self.q_norm_s, _DRAM)
         ttnn.deallocate(q)
         qf = self._rope(qn, qcos, qsin, _DRAM)
         ttnn.deallocate(qn)
-        qr = ttnn.typecast(qf, ttnn.bfloat16)
+        qb = ttnn.typecast(qf, ttnn.bfloat16)
         ttnn.deallocate(qf)
+        qr = ttnn.reshape(qb, (1, T, NIH, IHD), memory_config=_DRAM)
+        if qr is not qb:
+            ttnn.deallocate(qb)
+        return self._prefill_score(qr, T, pos, start_t, pt)
+
+    def _prefill_score(self, qr, T, pos, start_t, pt):
+        dev, nb = self.dev, self.nb
         width = max(1024, ((pos + T) // CR + 31) // 32 * 32)
         sc = self._shared("ps", T, lambda: IndexScore(dev, T, width, nb, prefill=True))
         out = ttnn.allocate_tensor_on_device(ttnn.Shape([T, width]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, dev, _DRAM)
@@ -297,8 +318,8 @@ class Indexer:
     _rope_cache = {}
 
     def _prefill_rope(self, T, pos, rope_rows):
-        """cos / sin of the chunk's blocks [1,1,T/4,128] (positions pos + 4j) and rows [1,T,1,128], shared by the
-        layers of one chunk."""
+        """cos / sin of the chunk's blocks [1,1,T/4,128] (positions pos + 4j) and of the q rows [1,1,T*4,128] (row
+        4t + h: position pos + t), shared by the layers of one chunk."""
         key = (id(self.dev), T, pos)
         c = Indexer._rope_cache
         if c.get("key") != key:
@@ -310,5 +331,6 @@ class Indexer:
             cos = torch.cat([a for a, _ in rows], dim=2)[..., :IHD]  # [1,1,T,128]
             sin = torch.cat([b for _, b in rows], dim=2)[..., :IHD]
             c["key"] = key
-            c["t"] = (up(cos[:, :, 0::CR]), up(sin[:, :, 0::CR]), up(cos.view(1, T, 1, IHD)), up(sin.view(1, T, 1, IHD)))
+            rep = lambda t: t.repeat_interleave(NIH, dim=2)  # [1,1,T*4,128]
+            c["t"] = (up(cos[:, :, 0::CR]), up(sin[:, :, 0::CR]), up(rep(cos)), up(rep(sin)))
         return c["t"]

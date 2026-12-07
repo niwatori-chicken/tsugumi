@@ -192,11 +192,14 @@ try:
                                             posd1)
             idx, mask = select(P0, TP, gen)
             idxd = ttnn.from_torch(idx.to(torch.int32), dtype=ttnn.uint32, device=dev)
-            t0 = time.time()
-            o = A(qd, kc, vc, posd1, ptd, idx=idxd, p0=P0)
-            ttnn.synchronize_device(dev)
-            dt = time.time() - t0
-            got = ttnn.to_torch(o).float()[0].permute(1, 0, 2)
+            for it in range(2):  # the second run is timed (the first compiles)
+                t0 = time.time()
+                o = A(qd, kc, vc, posd1, ptd, idx=idxd, p0=P0)
+                ttnn.synchronize_device(dev)
+                dt = time.time() - t0
+            got = ttnn.to_torch(o).float()
+            # [1, NH, T, HD] (32-query units) or [1, 1, T, NH*HD] (4-query units, QSA_PF_Q4)
+            got = got[0, 0].view(TP, NH, HD) if got.shape[1] == 1 else got[0].permute(1, 0, 2)
             r = ref(qs, Kq, Vq, P0, mask)
             print(f"sel{' small windows' if small else ''} prefill T={TP} P0={P0}: pcc {pcc(got, r):.6f} maxerr "
                   f"{(got - r).abs().max():.4f} nan {torch.isnan(got).sum().item()}  ({dt * 1e3:.0f} ms)", flush=True)

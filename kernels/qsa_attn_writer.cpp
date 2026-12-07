@@ -2,6 +2,8 @@
 // NORM 0: partial O (RT x HDT), m (RT), l (RT) fp32 tiles to PART (as gqa_attn_writer.cpp):
 //   page of (s, g, r, j) = ((s * NKV + g) * RT + r) * (HDT + 2) + j   (j < HDT: O, HDT: m, HDT+1: l)
 // NORM 1: O / l bf16 tiles to OUT [1, NH, T, HD]: page ((g * GH + r) * TT + qt) * HDT + d
+// NORM 2 (reader QMODE 2): the unit's tile (row h' * 4 + t: head g*GH + h', token 4qt + t) to OUT [1, 1, T, NH*HD]
+//   (the heads concatenated), as 128 B face-row runs: page (4qt / 32) * NH * HDT + (g * GH + h') * HDT + d
 // CT: 0 RT, 1 HDT, 2 NKV, 3 NORM, 4 GH, 5 TT, then accessor PART / OUT.  RT: 0 addr, 1 NU, then per unit: g, s, qt
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
@@ -28,6 +30,24 @@ void kernel_main() {
         const uint32_t g = get_arg_val<uint32_t>(2 + 3 * u);
         const uint32_t s = get_arg_val<uint32_t>(3 + 3 * u);
         const uint32_t qt = get_arg_val<uint32_t>(4 + 3 * u);
+        if constexpr (NORM == 2) {
+            const uint32_t q0 = qt * 4, so = (q0 & 15) * 32, sf = ((q0 & 31) >> 4) * 2;
+            const uint32_t pbase = (q0 / 32) * NKV * GH * HDT;
+            for (uint32_t d = 0; d < HDT; ++d) {
+                fb.wait_front(1);
+                const uint32_t l1 = fb.get_read_ptr();
+                for (uint32_t h = 0; h < GH; ++h) {
+                    const uint32_t page = pbase + (g * GH + h) * HDT + d;
+                    for (uint32_t f = 0; f < 2; ++f) {
+                        noc_async_write(l1 + ((h >> 2) * 2 + f) * 512 + (h & 3) * 128,
+                                        sO.get_noc_addr(page, (sf + f) * 512 + so), 128);
+                    }
+                }
+                noc.async_write_barrier();
+                fb.pop_front(1);
+            }
+            continue;
+        }
         if constexpr (NORM) {
             for (uint32_t r = 0; r < RT; ++r) {
                 for (uint32_t d = 0; d < HDT; ++d) {
