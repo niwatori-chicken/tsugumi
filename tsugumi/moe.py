@@ -142,24 +142,32 @@ class MoEDecode:
         self.dec = {}  # T -> MoEDecodeExperts / MoEDecodeBL (T-row decode modes)
         self.eng = None  # set by the engine (current mode's T)
         self.mm_gu = MoEGemm(dev, H, 2 * I, NN=int(env("MOE_NN_GU", "16")), RT=1, CT=4, layout=1 if self.bl else 0)
+        # gate/up GEMM writing silu(gate) * up (bank-local weights only; TSUGUMI_MOE_PF_FUSE=0: two outputs + op)
+        self.mm_gf = MoEGemm(dev, H, 2 * I, NN=int(env("MOE_NN_GU", "16")), RT=1, CT=4, layout=1, fuse=True) \
+            if self.bl else None
         self.mm_dn = MoEGemm(dev, I, H, NN=int(env("MOE_NN_DN", "32")), RT=1, CT=4, layout=2 if self.bl else 0)
         self.zrows = ttnn.from_torch(torch.zeros(1, 1, 32, H), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
                                      device=dev)
 
-    def _routed_c(self, h, logits):
+    def _routed_c(self, h, logits, overlap=None):
         """h [1,1,T,H] DRAM TILE, logits [1,1,T,E] -> routed experts' output [1,1,T,H] DRAM (host round trip for
-        the schedule)."""
+        the schedule). overlap: device work independent of the routing (the shared expert), enqueued while the host
+        waits for the top-k and builds the schedule (TSUGUMI_MOE_PF_ASYNC, default 1: the top-k is read without
+        blocking; the device ran idle ~0.6 ms a layer there, doc/14) -> (output, overlap())."""
         import numpy as np
         T, H, E, k, I = h.shape[-2], self.H, self.E, self.k, self.I
-        prof = env("MOE_PF_PROF", "0") == "1"  # wall time per stage (synchronizing) into self.pf_prof
-        if prof:
+        prof = env("MOE_PF_PROF", "0")  # wall time per stage into self.pf_prof: 1 synchronizing, 2 host only
+        if prof != "0":
             import time as _t
             self.pf_prof = getattr(self, "pf_prof", {})
-            ttnn.synchronize_device(self.dev)
+            sync = prof == "1"
+            if sync:
+                ttnn.synchronize_device(self.dev)
             _tl = [_t.perf_counter()]
 
             def tick(lab):
-                ttnn.synchronize_device(self.dev)
+                if sync:
+                    ttnn.synchronize_device(self.dev)
                 _tl.append(_t.perf_counter())
                 self.pf_prof[lab] = self.pf_prof.get(lab, 0.0) + _tl[-1] - _tl[-2]
         else:
@@ -167,13 +175,29 @@ class MoEDecode:
         val, idx = ttnn.topk(logits, k=k, dim=-1, largest=True, sorted=True)
         tick("topk")
         comb = env("MOE_PF_COMB", "1") == "1" and H % 512 == 0 and self.mm_dn.RT == 1
-        if comb:  # routing weights on the host (softmax over the top k in fp32): they go in the combine's table
-            wv = torch.softmax(ttnn.to_torch(val).reshape(T, k).float(), dim=-1).to(torch.bfloat16)
+        extra, hr = None, None
+        if comb and env("MOE_PF_ASYNC", "1") == "1":
+            hv = ttnn.from_device(val, blocking=False)
+            hi = ttnn.from_device(idx, blocking=False)
+            ev = ttnn.record_event(self.dev, ttnn.QueueId(0))
+            hr = ttnn.to_layout(h, ttnn.ROW_MAJOR_LAYOUT, memory_config=_DRAM)
+            extra = overlap() if overlap is not None else None
+            tick("enqueue shared")
+            ttnn.event_synchronize(ev)
+            tick("wait top-k")
+            wv = torch.softmax(ttnn.to_torch(hv).reshape(T, k).float(), dim=-1).to(torch.bfloat16)
+            ix = ttnn.to_torch(hi).reshape(T, k).to(torch.int64).numpy()
+            ttnn.deallocate(val)
+            ttnn.deallocate(idx)
         else:
-            w = ttnn.softmax(val, dim=-1, compute_kernel_config=self.ck)
-        ttnn.deallocate(val)
-        ix = ttnn.to_torch(idx).reshape(T, k).to(torch.int64).numpy()
-        ttnn.deallocate(idx)
+            extra = overlap() if overlap is not None else None
+            if comb:  # routing weights on the host (softmax over the top k in fp32): they go in the combine's table
+                wv = torch.softmax(ttnn.to_torch(val).reshape(T, k).float(), dim=-1).to(torch.bfloat16)
+            else:
+                w = ttnn.softmax(val, dim=-1, compute_kernel_config=self.ck)
+            ttnn.deallocate(val)
+            ix = ttnn.to_torch(idx).reshape(T, k).to(torch.int64).numpy()
+            ttnn.deallocate(idx)
         tick("readback")
         # schedule: rows sorted by expert, each expert's rows padded to whole row tiles
         ef = ix.reshape(-1)
@@ -182,38 +206,61 @@ class MoEDecode:
         tiles = (cnt + 31) // 32
         toff = np.concatenate([[0], np.cumsum(tiles)[:-1]])
         start = np.concatenate([[0], np.cumsum(cnt)[:-1]])
-        rank = np.arange(len(ef)) - start[ef[order]]
-        pos = np.empty(len(ef), dtype=np.int64)
-        pos[order] = toff[ef[order]] * 32 + rank
+        # sorted entry j (expert es[j]) goes to row toff[e] * 32 + j - start[e]; entry i is token i // k
+        p = np.arange(len(ef), dtype=np.int32) + (toff * 32 - start).astype(np.int32)[ef[order]]
+        pos = np.empty(len(ef), dtype=np.int32)
+        pos[order] = p
         Rm = -(-(T * k + 31 * E) // 32) * 32  # fixed per T: every row count fits
         src = np.full(Rm, T, dtype=np.int32)  # rows not used: a zero row (index T)
-        src[pos] = np.repeat(np.arange(T), k)
+        src[p] = order // k
         up = lambda a, dt, lay: ttnn.from_torch(torch.from_numpy(a), dtype=dt, layout=lay, device=self.dev)
         if not comb:
             src_t = up(src.reshape(1, Rm), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
             pos_t = up(pos.reshape(T, k).T.copy().astype(np.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)  # [k, T]
-        units = self.mm_gu.units(tiles, toff)
         tick("schedule")
         # gather the rows: X[r] = h[src[r]]
-        if comb:
-            hr = ttnn.to_layout(h, ttnn.ROW_MAJOR_LAYOUT, memory_config=_DRAM)
+        gath = comb and self.mm_gf is not None and env("MOE_PF_FUSE", "1") == "1" and env("MOE_PF_GATH", "1") == "1"
+        if gath:  # the fused gate/up GEMM reads the rows itself (moe_gemm GATH)
+            if hr is None:
+                hr = ttnn.to_layout(h, ttnn.ROW_MAJOR_LAYOUT, memory_config=_DRAM)
+            st = up(src.reshape(Rm // 32, 32).astype(np.uint32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
+            tick("gather")
+            a2 = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, Rm, I]), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.dev,
+                                                _DRAM)
+            self.mm_gf(hr, self.w_gu, a2, self.mm_gf.units(tiles, toff), gather=(hr, st, T))
+            ttnn.deallocate(hr)
+            ttnn.deallocate(st)
+            tick("gemm gu")
+        elif comb:
+            if hr is None:
+                hr = ttnn.to_layout(h, ttnn.ROW_MAJOR_LAYOUT, memory_config=_DRAM)
             st = up(src.reshape(Rm // 32, 32).astype(np.uint32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
             X = self._pf_gather(hr, st, Rm, T)
             ttnn.deallocate(hr)
             ttnn.deallocate(st)
         else:
             X = self._gather_old(h, src_t, Rm, T)
-        tick("gather")
+        if not gath:
+            tick("gather")
         al = lambda: ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, Rm, I]), ttnn.bfloat16, ttnn.TILE_LAYOUT,
                                                     self.dev, _DRAM)
-        g, u = al(), al()
-        self.mm_gu(X, self.w_gu, g, units, Y2=u)  # gate and up halves straight into two tensors
-        ttnn.deallocate(X)
-        tick("gemm gu")
-        a2 = ttnn.multiply(g, u, input_tensor_a_activations=[ttnn.UnaryOpType.SILU], memory_config=_DRAM)
-        ttnn.deallocate(g)
-        ttnn.deallocate(u)
-        tick("silu*u")
+        if gath:
+            pass
+        elif self.mm_gf is not None and env("MOE_PF_FUSE", "1") == "1":
+            a2 = al()
+            self.mm_gf(X, self.w_gu, a2, self.mm_gf.units(tiles, toff))  # silu(gate) * up
+            ttnn.deallocate(X)
+            tick("gemm gu")
+        else:
+            g, u = al(), al()
+            # gate and up halves straight into two tensors
+            self.mm_gu(X, self.w_gu, g, self.mm_gu.units(tiles, toff), Y2=u)
+            ttnn.deallocate(X)
+            tick("gemm gu")
+            a2 = ttnn.multiply(g, u, input_tensor_a_activations=[ttnn.UnaryOpType.SILU], memory_config=_DRAM)
+            ttnn.deallocate(g)
+            ttnn.deallocate(u)
+            tick("silu*u")
         if comb:
             tbl = np.empty((T, 2 * k), dtype=np.uint32)
             tbl[:, :k] = pos.reshape(T, k)
@@ -228,7 +275,7 @@ class MoEDecode:
             tick("combine")
             ttnn.deallocate(Y)
             ttnn.deallocate(tb)
-            return out
+            return (out, extra) if overlap is not None else out
         Y = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, Rm, H]), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.dev, _DRAM)
         self.mm_dn(a2, self.w_dn, Y, self.mm_dn.units(tiles, toff))
         ttnn.deallocate(a2)
@@ -250,7 +297,7 @@ class MoEDecode:
         out = ttnn.sum(Ow, dim=1, keepdim=True, memory_config=_DRAM)
         ttnn.deallocate(Ow)
         tick("combine")
-        return out
+        return (out, extra) if overlap is not None else out
 
     def _gather_old(self, h, src_t, Rm, T):
         """X [Rm, H] tiled = rows src of [h; zero row] (concat + to_layout + embedding)."""
@@ -469,13 +516,16 @@ class MoEDecode:
         sg = ttnn.slice(r, (0, 0, 0, self.E), (1, 1, T, self.E + 1), memory_config=_DRAM)
         ttnn.deallocate(r)
         if self.routed and self.impl == "C":
-            s = pf._mlp(self.shared, h)
-            gt = ttnn.sigmoid(sg, memory_config=_DRAM)
-            ttnn.deallocate(sg)
-            out = ttnn.multiply(s, gt, memory_config=_DRAM)
-            ttnn.deallocate(s)
-            ttnn.deallocate(gt)
-            rr = self._routed_c(h, logits)
+            def shared():  # the shared expert, gated (enqueued while the host builds the routed schedule)
+                s = pf._mlp(self.shared, h)
+                gt = ttnn.sigmoid(sg, memory_config=_DRAM)
+                ttnn.deallocate(sg)
+                out = ttnn.multiply(s, gt, memory_config=_DRAM)
+                ttnn.deallocate(s)
+                ttnn.deallocate(gt)
+                return out
+
+            rr, out = self._routed_c(h, logits, overlap=shared)
             ttnn.deallocate(logits)
             o2 = ttnn.add(out, rr, memory_config=_DRAM)
             ttnn.deallocate(out)
