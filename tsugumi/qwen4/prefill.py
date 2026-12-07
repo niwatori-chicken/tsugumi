@@ -18,6 +18,7 @@ import time
 import torch
 import ttnn
 
+from ..env import env
 from ..prefill import DRAM, LargePrefill, _dbg
 from .qsa_attn import Qwen4Attn
 
@@ -64,6 +65,8 @@ class Qwen4LargePrefill(LargePrefill):
 
         self._ahead = ThreadPoolExecutor(1)
 
+    mark = None  # callable(label) after each part of a chunk (profiling), or None
+
     def _rows4(self, t):
         """Stacked [1,1,HC*32,H] with rows repeated per block -> [1,HC,1,H] (row 0 of every block)."""
         r = ttnn.reshape(t, (1, self.HC, 32, t.shape[-1]))
@@ -79,7 +82,7 @@ class Qwen4LargePrefill(LargePrefill):
         HC, Rk = self.HC, gr.Rk
         hn = ttnn.rms_norm(h4, epsilon=self.eng.eps, memory_config=DRAM, compute_kernel_config=self.ck)
         d4 = self._mmx(hn, w["wd4"], dtype=ttnn.float32)  # [1,HC,T,Rk(+32)]
-        d = ttnn.sum(d4, dim=1, keepdim=True, memory_config=DRAM)
+        d = self._sum_streams(d4, T)
         ttnn.deallocate(d4)
         act = ttnn.silu(ttnn.slice(d, (0, 0, 0, 0), (1, 1, T, Rk), memory_config=DRAM), memory_config=DRAM)
         act = ttnn.typecast(act, ttnn.bfloat16)
@@ -94,6 +97,11 @@ class Qwen4LargePrefill(LargePrefill):
         ttnn.deallocate(d)
         m = self._mmx(act, gr.wu)  # [1,1,T,HC*H]
         ttnn.deallocate(act)
+        if env("QWEN4_PF_MIX", "1") == "1":  # sigmoid(m_s) * hn_s * nw_s summed over the streams in one kernel
+            a = self.eng.cx.kern.mix(m, hn, gr.nw, HC)
+            ttnn.deallocate(m)
+            ttnn.deallocate(hn)
+            return a, inj
         H = self.H
         m4 = ttnn.concat([ttnn.slice(m, (0, 0, 0, s * H), (1, 1, T, (s + 1) * H), memory_config=DRAM)
                           for s in range(HC)], dim=1, memory_config=DRAM)
@@ -106,6 +114,19 @@ class Qwen4LargePrefill(LargePrefill):
         a = ttnn.sum(mw, dim=1, keepdim=True, memory_config=DRAM)
         ttnn.deallocate(mw)
         return ttnn.typecast(a, ttnn.bfloat16) if a.dtype != ttnn.bfloat16 else a, inj
+
+    def _sum_streams(self, x4, T):
+        """[1,HC,T,N] -> [1,1,T,N]: slices and adds (ttnn.sum over dim 1 of an fp32 tensor runs as transpose + reduce
+        + transpose: ~1 ms at T=2048, doc/14)."""
+        N = x4.shape[-1]
+        acc = ttnn.slice(x4, (0, 0, 0, 0), (1, 1, T, N), memory_config=DRAM)
+        for s in range(1, self.HC):
+            p = ttnn.slice(x4, (0, s, 0, 0), (1, s + 1, T, N), memory_config=DRAM)
+            a2 = ttnn.add(acc, p, memory_config=DRAM)
+            ttnn.deallocate(acc)
+            ttnn.deallocate(p)
+            acc = a2
+        return acc
 
     @staticmethod
     def _inject(h4, o, inj):
@@ -143,8 +164,11 @@ class Qwen4LargePrefill(LargePrefill):
         gn = nrm(gv, w["nc"])
         cat = ttnn.concat([self.ple_carry, gn], dim=2, memory_config=DRAM)  # [1,HC,T+32,H]
         conv = ttnn.multiply(gn, w["taps"][3], memory_config=DRAM)
-        for j, S in enumerate(self._ple_shift[T]):
-            sj = ttnn.matmul(S, cat, memory_config=DRAM, compute_kernel_config=self.sel_ck)
+        for j, (S, d) in enumerate(zip(self._ple_shift[T], (9, 6, 3))):
+            if env("QWEN4_PLE_SHIFT_MM", "0") == "1":
+                sj = ttnn.matmul(S, cat, memory_config=DRAM, compute_kernel_config=self.sel_ck)
+            else:  # rows 32 - d .. of [carry; gn]: a row slice (the shift matmul took ~3 ms at T=2048)
+                sj = ttnn.slice(cat, (0, 0, 32 - d, 0), (1, self.HC, 32 - d + T, H), memory_config=DRAM)
             t = ttnn.multiply(sj, w["taps"][j], memory_config=DRAM)
             ttnn.deallocate(sj)
             c2 = ttnn.add(conv, t, memory_config=DRAM)
@@ -248,32 +272,43 @@ class Qwen4LargePrefill(LargePrefill):
         sdpa_cfg = self._sdpa_cfg(T, pos)
         ttnn.copy_host_to_device_tensor(ttnn.from_torch(torch.tensor([pos], dtype=torch.int32), dtype=ttnn.int32),
                                         self.start_t)
+        mark = self.mark or (lambda lab: None)  # profiling (scripts/qwen4_profile_prefill.py): sync after each part
+        mark("input")
         for i, L in enumerate(e.layers):
             if i == e.ple_layer:
                 h2 = self._ple(h4, eng_rows, T, n)
                 ttnn.deallocate(h4)
                 h4 = h2
+                mark("ple")
             a, inj = self._gr(L["gr_attn"], h4, T)
+            mark("gr")
             if L["type"] == "linear_attention":
                 o = self._gdn(i, L["mix"], a, T, n, mask)
+                mark("gdn")
             else:
                 o = self._attn(L["mix"], a, T, pos, cos, sin, pt_chunk, pt_full, sdpa_cfg)
+                mark("attn")
             ttnn.deallocate(a)
             h2 = self._inject(h4, o, inj)
             for t in (o, inj, h4):
                 ttnn.deallocate(t)
             h4 = h2
+            mark("inject")
             a, inj = self._gr(L["gr_mlp"], h4, T)
+            mark("gr")
             o = self._mlp(L["mlp"], a)
             ttnn.deallocate(a)
+            mark("moe")
             h2 = self._inject(h4, o, inj)
             for t in (o, inj, h4):
                 ttnn.deallocate(t)
             h4 = h2
+            mark("inject")
             _dbg(self.dev, f'layer {i} done')
         ttnn.deallocate(eng_rows)
         if with_mtp and e.mtp is not None:
             self._mtp_kv(xe, h4, prev_hid, T, pos, cos, sin, pt_chunk)
+            mark("mtp")
         for t in (cos, sin, pt_chunk) + ((mask,) if mask is not None else ()):
             ttnn.deallocate(t)
         return h4, T, n

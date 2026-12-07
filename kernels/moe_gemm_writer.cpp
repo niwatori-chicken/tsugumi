@@ -3,6 +3,8 @@
 // SPLIT: columns >= Nt/2 go to a second tensor Y2 (gate | up halves of one matmul into two [R, N/2] tensors).
 // CT: 0 Nt, 1 NN, 2 CT, 3 RT, 4 DBG (1: skip the writes), 5 SPLIT, 6 U (unit slots per core), accessors Y, Y2.
 // RT: 0 addr Y, 1 n units, then U x (e, r0, nr, n0), then addr Y2
+// ROWMAJ=1 (RT = 1, no SPLIT): Y is row-major [R, Nt*32] (page = row); a block is [32, CT*32] row-major (compute
+// pack_untilize): 32 row writes of CT*64 bytes.
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
@@ -34,6 +36,17 @@ void kernel_main() {
             const uint32_t rr = nr - g < RT ? nr - g : RT;
             for (uint32_t nb = 0; nb < NN; nb += CT) {
                 co.wait_front(RT * CT);
+#if ROWMAJ
+                {
+                    const uint32_t l1 = co.get_read_ptr(), row0 = (r0 + g) * 32;
+                    for (uint32_t r = 0; r < (DBG ? 0 : 32); ++r) {
+                        noc_async_write(l1 + r * CT * 64, sY.get_noc_addr(row0 + r, (n0 + nb) * 64), CT * 64);
+                    }
+                    noc.async_write_barrier();
+                    co.pop_front(RT * CT);
+                    continue;
+                }
+#endif
                 uint32_t j = 0;
                 for (uint32_t r = 0; r < (DBG ? 0 : rr); ++r) {
                     for (uint32_t c = 0; c < CT; ++c, ++j) {

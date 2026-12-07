@@ -57,7 +57,10 @@ class MoEGemm:
         return out
 
     def __call__(self, X, W, Y, units, Y2=None):
-        """Y2: when given, output columns >= N/2 go there (Y and Y2 [1,1,R,N/2])."""
+        """Y2: when given, output columns >= N/2 go there (Y and Y2 [1,1,R,N/2]). Y in ROW_MAJOR layout (RT = 1): the
+        compute packs untilized and the writer writes rows (MoE prefill combine, tsugumi/moe.py)."""
+        rm = Y.layout == ttnn.ROW_MAJOR_LAYOUT
+        assert not rm or (self.RT == 1 and Y2 is None)
         nc = len(self.coords)
         units = np.asarray(units, dtype=np.int64).reshape(-1, 4)
         n = len(units)
@@ -90,7 +93,8 @@ class MoEGemm:
             ttnn.TensorAccessorArgs(Y2 if Y2 is not None else Y).get_compile_time_args()
         K = lambda src, cta, rt, cfg: ttnn.KernelDescriptor(
             kernel_source=os.path.join(KDIR, src), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-            core_ranges=self.cores, compile_time_args=cta, runtime_args=rt, config=cfg)
+            core_ranges=self.cores, compile_time_args=cta, runtime_args=rt, config=cfg,
+            defines=[("ROWMAJ", "1" if rm else "0")])
         prog = ttnn.ProgramDescriptor(kernels=[
             K("moe_gemm_reader.cpp", r_ct, rd, ttnn.ReaderConfigDescriptor()),
             K("moe_gemm_writer.cpp", w_ct, wr, ttnn.WriterConfigDescriptor()),

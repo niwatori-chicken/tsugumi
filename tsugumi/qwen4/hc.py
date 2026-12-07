@@ -194,6 +194,27 @@ class HCKernels:
         ttnn.generic_op(ins[:4] + ([RINV] if rn else []) + [A], prog)
         return A
 
+    def mix(self, M, HN, NW, HC):
+        """Large-T prefill: A [1,1,T,H] = sum_s sigmoid(M[:, stream s]) * HN_s * NW_s (kernels/hc_mix_*.cpp). M = ACT @ WU
+        [1,1,T,HC*H] (column tile s*Ht + j), HN [1,HC,T,H], NW [1,1,HC*32,H] (norm_w), all bf16 TILE DRAM."""
+        T, Ht = HN.shape[-2], HN.shape[-1] // 32
+        TT = T // 32
+        assert M.shape[-1] == HC * Ht * 32 and M.shape[-2] == T and T % 32 == 0
+        nc = min(self.nc, Ht * TT)
+        acc = lambda t: ttnn.TensorAccessorArgs(t).get_compile_time_args()
+        A = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, T, Ht * 32]), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.dev,
+                                           _DRAM)
+        cbs = [self._cb(0, 2 * HC, ttnn.bfloat16, 2048), self._cb(1, 2 * HC, ttnn.bfloat16, 2048),
+               self._cb(2, 2 * HC, ttnn.bfloat16, 2048), self._cb(3, 2, ttnn.bfloat16, 2048)]
+        ins = [M, HN, NW]
+        prog = ttnn.ProgramDescriptor(kernels=[
+            self._k("hc_mix_reader.cpp", [Ht, TT, HC, nc] + sum((acc(t) for t in ins), []),
+                    [t.buffer_address() for t in ins], ttnn.ReaderConfigDescriptor()),
+            self._k("hc_mix_writer.cpp", [Ht, TT, nc] + acc(A), [A.buffer_address()], ttnn.WriterConfigDescriptor()),
+            self._k("hc_mix_compute.cpp", [Ht, TT, HC, nc], [], self.mck)], cbs=cbs)
+        ttnn.generic_op(ins + [A], prog)
+        return A
+
 
 def to_streams_host(x, HC):
     """[T<=32, HC*H] (torch) -> [1,1,HC*32,H] rows (padded with zero rows)."""

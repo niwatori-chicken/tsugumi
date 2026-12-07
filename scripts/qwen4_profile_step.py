@@ -36,7 +36,7 @@ def summary():
     clk = 1.35  # cycles per ns (AICLK 1350 MHz)
     segs, cur = [], [rows[0]]
     for a, b in zip(rows, rows[1:]):
-        if (b["start"] - a["end"]) / clk > 2e6:
+        if (b["start"] - a["end"]) / clk > 4.5e6:  # the marks pause 5 ms; host work inside a part (MoE schedule) < 4.5
             segs.append(cur)
             cur = []
         cur.append(b)

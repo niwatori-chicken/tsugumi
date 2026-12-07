@@ -151,14 +151,33 @@ class MoEDecode:
         the schedule)."""
         import numpy as np
         T, H, E, k, I = h.shape[-2], self.H, self.E, self.k, self.I
+        prof = env("MOE_PF_PROF", "0") == "1"  # wall time per stage (synchronizing) into self.pf_prof
+        if prof:
+            import time as _t
+            self.pf_prof = getattr(self, "pf_prof", {})
+            ttnn.synchronize_device(self.dev)
+            _tl = [_t.perf_counter()]
+
+            def tick(lab):
+                ttnn.synchronize_device(self.dev)
+                _tl.append(_t.perf_counter())
+                self.pf_prof[lab] = self.pf_prof.get(lab, 0.0) + _tl[-1] - _tl[-2]
+        else:
+            tick = lambda lab: None
         val, idx = ttnn.topk(logits, k=k, dim=-1, largest=True, sorted=True)
-        w = ttnn.softmax(val, dim=-1, compute_kernel_config=self.ck)
+        tick("topk")
+        comb = env("MOE_PF_COMB", "1") == "1" and H % 512 == 0 and self.mm_dn.RT == 1
+        if comb:  # routing weights on the host (softmax over the top k in fp32): they go in the combine's table
+            wv = torch.softmax(ttnn.to_torch(val).reshape(T, k).float(), dim=-1).to(torch.bfloat16)
+        else:
+            w = ttnn.softmax(val, dim=-1, compute_kernel_config=self.ck)
         ttnn.deallocate(val)
         ix = ttnn.to_torch(idx).reshape(T, k).to(torch.int64).numpy()
         ttnn.deallocate(idx)
+        tick("readback")
         # schedule: rows sorted by expert, each expert's rows padded to whole row tiles
         ef = ix.reshape(-1)
-        order = np.argsort(ef, kind="stable")
+        order = np.argsort(ef.astype(np.int16), kind="stable")  # int16: radix sort (12x faster than int64)
         cnt = np.bincount(ef, minlength=E)
         tiles = (cnt + 31) // 32
         toff = np.concatenate([[0], np.cumsum(tiles)[:-1]])
@@ -170,28 +189,50 @@ class MoEDecode:
         src = np.full(Rm, T, dtype=np.int32)  # rows not used: a zero row (index T)
         src[pos] = np.repeat(np.arange(T), k)
         up = lambda a, dt, lay: ttnn.from_torch(torch.from_numpy(a), dtype=dt, layout=lay, device=self.dev)
-        src_t = up(src.reshape(1, Rm), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
-        pos_t = up(pos.reshape(T, k).T.copy().astype(np.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)  # [k, T]
+        if not comb:
+            src_t = up(src.reshape(1, Rm), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
+            pos_t = up(pos.reshape(T, k).T.copy().astype(np.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)  # [k, T]
         units = self.mm_gu.units(tiles, toff)
+        tick("schedule")
         # gather the rows: X[r] = h[src[r]]
-        hz = ttnn.concat([h, self.zrows], dim=2, memory_config=_DRAM)
-        hz_rm = ttnn.reshape(ttnn.to_layout(hz, ttnn.ROW_MAJOR_LAYOUT, memory_config=_DRAM), (T + 32, H))
-        ttnn.deallocate(hz)
-        X = ttnn.embedding(src_t, hz_rm, layout=ttnn.TILE_LAYOUT, memory_config=_DRAM)
-        ttnn.deallocate(hz_rm)
-        ttnn.deallocate(src_t)
-        X = ttnn.reshape(X, (1, 1, Rm, H))
+        if comb:
+            hr = ttnn.to_layout(h, ttnn.ROW_MAJOR_LAYOUT, memory_config=_DRAM)
+            st = up(src.reshape(Rm // 32, 32).astype(np.uint32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
+            X = self._pf_gather(hr, st, Rm, T)
+            ttnn.deallocate(hr)
+            ttnn.deallocate(st)
+        else:
+            X = self._gather_old(h, src_t, Rm, T)
+        tick("gather")
         al = lambda: ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, Rm, I]), ttnn.bfloat16, ttnn.TILE_LAYOUT,
                                                     self.dev, _DRAM)
         g, u = al(), al()
         self.mm_gu(X, self.w_gu, g, units, Y2=u)  # gate and up halves straight into two tensors
         ttnn.deallocate(X)
+        tick("gemm gu")
         a2 = ttnn.multiply(g, u, input_tensor_a_activations=[ttnn.UnaryOpType.SILU], memory_config=_DRAM)
         ttnn.deallocate(g)
         ttnn.deallocate(u)
+        tick("silu*u")
+        if comb:
+            tbl = np.empty((T, 2 * k), dtype=np.uint32)
+            tbl[:, :k] = pos.reshape(T, k)
+            tbl[:, k:] = wv.view(torch.int16).numpy().astype(np.uint32) & 0xFFFF
+            Y = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, Rm, H]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT,
+                                               self.dev, _DRAM)
+            self.mm_dn(a2, self.w_dn, Y, self.mm_dn.units(tiles, toff))  # rows written untilized
+            ttnn.deallocate(a2)
+            tick("gemm dn")
+            tb = up(tbl, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
+            out = self._pf_combine(Y, tb, T)
+            tick("combine")
+            ttnn.deallocate(Y)
+            ttnn.deallocate(tb)
+            return out
         Y = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, Rm, H]), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.dev, _DRAM)
         self.mm_dn(a2, self.w_dn, Y, self.mm_dn.units(tiles, toff))
         ttnn.deallocate(a2)
+        tick("gemm dn")
         # combine: out[t] = sum_j Y[pos[t, j]]
         Yr = ttnn.reshape(ttnn.to_layout(Y, ttnn.ROW_MAJOR_LAYOUT, memory_config=_DRAM), (Rm, H))
         ttnn.deallocate(Y)
@@ -208,6 +249,91 @@ class MoEDecode:
         ttnn.deallocate(wT)
         out = ttnn.sum(Ow, dim=1, keepdim=True, memory_config=_DRAM)
         ttnn.deallocate(Ow)
+        tick("combine")
+        return out
+
+    def _gather_old(self, h, src_t, Rm, T):
+        """X [Rm, H] tiled = rows src of [h; zero row] (concat + to_layout + embedding)."""
+        H = self.H
+        hz = ttnn.concat([h, self.zrows], dim=2, memory_config=_DRAM)
+        hz_rm = ttnn.reshape(ttnn.to_layout(hz, ttnn.ROW_MAJOR_LAYOUT, memory_config=_DRAM), (T + 32, H))
+        ttnn.deallocate(hz)
+        X = ttnn.embedding(src_t, hz_rm, layout=ttnn.TILE_LAYOUT, memory_config=_DRAM)
+        ttnn.deallocate(hz_rm)
+        ttnn.deallocate(src_t)
+        return ttnn.reshape(X, (1, 1, Rm, H))
+
+    def _pf_kernels(self):
+        import os as _os
+        g = self.dev.compute_with_storage_grid_size()
+        cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(g.x - 1, g.y - 1))])
+        kd = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "..", "kernels")
+        kern = lambda src, ct, rt, cfg: ttnn.KernelDescriptor(
+            kernel_source=_os.path.join(kd, src), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=cores, compile_time_args=ct, common_runtime_args=rt,
+            defines=[("GRID_X", str(g.x)), ("PFC_DBG", _os.environ.get("PFC_DBG", "0"))], config=cfg)
+        cb = lambda i, n, dt, ps: ttnn.CBDescriptor(total_size=n * ps, core_ranges=cores, format_descriptors=[
+            ttnn.CBFormatDescriptor(buffer_index=i, data_format=dt, page_size=ps)])
+        return g.x * g.y, kern, cb
+
+    def _pf_gather(self, HR, SRC, Rm, T, CW=256):
+        """X [1,1,Rm,H] tiled = rows SRC of HR (row-major [T, H]; SRC >= T: zero rows) (kernels/moe_pf_gather_*)."""
+        H = self.H
+        RT, NB, PT = Rm // 32, H // CW, CW // 32
+        nmax, kern, cb = self._pf_kernels()
+        nc = min(nmax, RT * NB)
+        X = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, Rm, H]), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.dev, _DRAM)
+        acc = lambda t: ttnn.TensorAccessorArgs(t).get_compile_time_args()
+        ck = ttnn.ComputeConfigDescriptor()
+        ck.fp32_dest_acc_en = False
+        prog = ttnn.ProgramDescriptor(kernels=[
+            kern("moe_pf_gather_reader.cpp", [RT, NB, nc, 2 * CW, T] + acc(HR) + acc(SRC),
+                 [HR.buffer_address(), SRC.buffer_address()], ttnn.ReaderConfigDescriptor()),
+            kern("moe_pf_gather_writer.cpp", [RT, NB, nc, PT] + acc(X), [X.buffer_address()],
+                 ttnn.WriterConfigDescriptor()),
+            kern("moe_pf_gather_compute.cpp", [RT, NB, nc, PT], [], ck)],
+            cbs=[cb(0, 2 * PT, ttnn.bfloat16, 2048), cb(2, 2 * PT, ttnn.bfloat16, 2048), cb(5, 1, ttnn.uint32, 128)])
+        ttnn.generic_op([HR, SRC, X], prog)
+        return X
+
+    def _pf_combine(self, Y, TBL, T):
+        """out [1,1,T,H] TILE = sum_j w[t, j] * Y[pos[t, j]] (kernels/moe_pf_comb_*.cpp): Y row-major [Rm, H], TBL
+        row-major uint32 [T, 2k] (pos, then bf16 weight bits)."""
+        import os as _os
+        H, k = self.H, self.k
+        CW = int(_os.environ.get("PFC_CW", "256"))  # columns of a block (rows read as CW*2 bytes)
+        PT = CW // 32  # 2 KB pseudo-tiles of a slot's [32, CW] block (a multiple of 4)
+        TT, NB = T // 32, H // CW
+        g = self.dev.compute_with_storage_grid_size()
+        cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(g.x - 1, g.y - 1))])
+        nc = min(g.x * g.y, TT * NB)
+        O = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, T, H]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, self.dev,
+                                           _DRAM)
+        acc = lambda t: ttnn.TensorAccessorArgs(t).get_compile_time_args()
+        kd = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "..", "kernels")
+        kern = lambda src, ct, rt, cfg: ttnn.KernelDescriptor(
+            kernel_source=_os.path.join(kd, src), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=cores, compile_time_args=ct, common_runtime_args=rt,
+            defines=[("GRID_X", str(g.x)), ("PFC_DBG", _os.environ.get("PFC_DBG", "0"))],
+            config=cfg)
+        cb = lambda i, n, dt, ps: ttnn.CBDescriptor(total_size=n * ps, core_ranges=cores, format_descriptors=[
+            ttnn.CBFormatDescriptor(buffer_index=i, data_format=dt, page_size=ps)])
+        ck = ttnn.ComputeConfigDescriptor()
+        ck.math_fidelity = ttnn.MathFidelity.HiFi4
+        ck.fp32_dest_acc_en = True
+        ck.math_approx_mode = False
+        prog = ttnn.ProgramDescriptor(kernels=[
+            kern("moe_pf_comb_reader.cpp", [TT, NB, k, nc, 2 * CW] + acc(Y) + acc(TBL), [Y.buffer_address(),
+                                                                                  TBL.buffer_address()],
+                 ttnn.ReaderConfigDescriptor()),
+            kern("moe_pf_comb_writer.cpp", [TT, NB, nc, 2 * CW] + acc(O), [O.buffer_address()], ttnn.WriterConfigDescriptor()),
+            kern("moe_pf_comb_compute.cpp", [TT, NB, k, nc, PT], [], ck)],
+            cbs=[cb(0, 2 * PT * k, ttnn.bfloat16, 2048), cb(1, PT * k, ttnn.bfloat16, 2048),
+                 cb(2, 2 * PT, ttnn.bfloat16, 2048),
+                 cb(5, 32, ttnn.uint32, 8 * k)])  # table rows of 32 tokens
+        ttnn.generic_op([Y, TBL, O], prog)
+        out = ttnn.to_layout(O, ttnn.TILE_LAYOUT, memory_config=_DRAM)
+        ttnn.deallocate(O)
         return out
 
     # ---- routing: [rows, E] weights, zero outside each row's top k ----
