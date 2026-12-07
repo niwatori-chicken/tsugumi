@@ -28,9 +28,11 @@ def kv_cache(dev, nblocks, NKV, HD, block_size=64):
 
 
 def _K(src, ct, rt, cfg, cores):
+    dbg = os.environ.get("QSA_DBG", "0")  # timing experiments (kernels/qsa_attn_*.cpp)
     return ttnn.KernelDescriptor(kernel_source=os.path.join(KDIR, src),
                                  source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=cores,
-                                 compile_time_args=ct, runtime_args=rt, config=cfg)
+                                 compile_time_args=ct, runtime_args=rt, config=cfg,
+                                 defines=[("QSA_DBG", dbg)] if dbg != "0" else [])
 
 
 def _cb(cores, index, ntiles, dtype, ps=None):
@@ -125,7 +127,7 @@ class QSAAttention(GQAAttention):
         bf, f32 = ttnn.bfloat16, ttnn.float32
         return [
             _cb(mc, 0, RT * HDT, bf), _cb(mc, 1, CT * HDT, bf), _cb(mc, 2, CT * HDT, bf),  # Q, K, V (bf16 tiles)
-            _cb(mc, 3, CT if self.qmode == 1 else RT * CT, bf), _cb(mc, 4, 1, bf), _cb(mc, 5, 1, bf),  # mask, ...
+            _cb(mc, 3, CT if self.qmode == 1 else (2 if self.qmode == 2 else 1) * RT * CT, bf), _cb(mc, 4, 1, bf), _cb(mc, 5, 1, bf),  # mask, ...
             _cb(mc, 6, RT * CT, f32), _cb(mc, 7, RT * CT, bf),  # S, P
             _cb(mc, 8, RT, f32), _cb(mc, 9, RT, f32), _cb(mc, 10, RT, f32), _cb(mc, 11, RT, f32),  # m, l
             _cb(mc, 12, RT, f32), _cb(mc, 13, RT * HDT, f32), _cb(mc, 14, RT * HDT, f32),  # alpha, O

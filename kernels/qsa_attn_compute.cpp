@@ -28,6 +28,9 @@
 #include "api/compute/pack.h"
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/cb_api.h"
+#ifndef QSA_DBG
+#define QSA_DBG 0  // debug (timing): 4 no tilize, 8 no Q K^T, 16 no P V, 32 no softmax (rowmax, exp), 64 no chunk work at all
+#endif
 
 constexpr uint32_t c_Q = 0, c_K = 1, c_V = 2, c_MASK = 3, c_SC = 4, c_INFO = 5, c_S = 6, c_P = 7, c_M0 = 8,
                    c_M1 = 9, c_L0 = 10, c_L1 = 11, c_A = 12, c_O0 = 13, c_O1 = 14, c_FO = 16, c_FM = 17, c_FL = 18,
@@ -92,6 +95,17 @@ void kernel_main() {
 
     for (uint32_t i = 0; i < nloc; ++i) {
         const bool masked = (c0 + i + 1) * CT * 32 > P0 + 1;
+        if constexpr ((QSA_DBG & 64) != 0) {  // consume the reader's chunk only
+            cb_wait_front(c_KR, CT * HDT);
+            cb_pop_front(c_KR, CT * HDT);
+            if (masked) {
+                cb_wait_front(c_MASK, MT);
+                cb_pop_front(c_MASK, MT);
+            }
+            cb_wait_front(c_VR, CT * HDT);
+            cb_pop_front(c_VR, CT * HDT);
+            continue;
+        }
         // FP8 rows -> bf16 tiles (32 keys x HD per tilize block)
         for (uint32_t kv = 0; kv < 2; ++kv) {
             const uint32_t src = kv ? c_VR : c_KR, dst = kv ? c_V : c_K;
@@ -101,7 +115,7 @@ void kernel_main() {
             reconfig_data_format_srca(src);
             pack_reconfig_data_format(dst);
             tilize_init(src, HDT, dst);
-            for (uint32_t j = 0; j < CT; ++j) {
+            for (uint32_t j = 0; j < ((QSA_DBG & 4) ? 0 : CT); ++j) {
                 tilize_block(src, HDT, dst, j * HDT, j * HDT);
             }
             tilize_uninit(src, dst);
@@ -121,7 +135,7 @@ void kernel_main() {
                 }
                 reconfig_data_format(c_K, c_Q);
                 matmul_init(c_Q, c_K, 1);
-                for (uint32_t d = 0; d < HDT; ++d) {
+                for (uint32_t d = 0; d < ((QSA_DBG & 8) ? 0 : HDT); ++d) {
                     matmul_tiles(c_Q, c_K, r * HDT + d, j * HDT + d, 0);
                 }
                 tile_regs_commit();
@@ -142,7 +156,7 @@ void kernel_main() {
             tile_regs_acquire();
             reconfig_data_format(c_S, c_SC);
             reduce_init<PoolType::MAX, ReduceDim::REDUCE_ROW>(c_S, c_SC, m_nxt);
-            for (uint32_t j = 0; j < CT; ++j) {
+            for (uint32_t j = 0; j < ((QSA_DBG & 32) ? 0 : CT); ++j) {
                 reduce_tile<PoolType::MAX, ReduceDim::REDUCE_ROW>(c_S, c_SC, r * CT + j, 0, 0);
             }
             reduce_uninit();
@@ -180,8 +194,10 @@ void kernel_main() {
                 reconfig_data_format(c_S, m_nxt);
                 sub_bcast_cols_init(c_S, m_nxt);
                 sub_tiles_bcast_cols(c_S, m_nxt, r * CT + j, r, 0);
-                exp_tile_init();
-                exp_tile(0);
+                if (!(QSA_DBG & 32)) {
+                    exp_tile_init();
+                    exp_tile(0);
+                }
                 tile_regs_commit();
                 tile_regs_wait();
                 pack_to(0, c_P);
@@ -225,7 +241,7 @@ void kernel_main() {
                 for (uint32_t k = 0; k < n; ++k) mul_binary_tile(k, OG, k);
                 reconfig_data_format(c_V, c_P);
                 matmul_init(c_P, c_V, 0);
-                for (uint32_t k = 0; k < n; ++k) {
+                for (uint32_t k = 0; k < ((QSA_DBG & 16) ? 0 : n); ++k) {
                     for (uint32_t j = 0; j < CT; ++j) {
                         matmul_tiles(c_P, c_V, r * CT + j, j * HDT + d0 + k, k);
                     }

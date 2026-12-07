@@ -34,6 +34,9 @@
 #include "api/dataflow/noc.h"
 #include "api/dataflow/circular_buffer.h"
 #include "api/tensor/noc_traits.h"
+#ifndef QSA_DBG
+#define QSA_DBG 0  // debug (prefill timing): 1 no mask building (SEL), 2 no K / V reads (SEL)
+#endif
 
 constexpr uint32_t c_Q = 0, c_MASK = 3, c_SC = 4, c_INFO = 5, c_CONST = 19, c_SCR = 20, c_PT = 21, c_KR = 22,
                    c_VR = 23, c_IDX = 24, c_MEMB = 25, c_LST = 26;
@@ -314,7 +317,7 @@ void kernel_main() {
             uint32_t ns = 0, ord = 0;
             auto emit = [&]() {
                 ckr.reserve_back(CT * HDT);
-                for (uint32_t i = 0; i < SPC; ++i) {  // empty slots: block blk[0] (finite values; masked)
+                for (uint32_t i = 0; i < ((QSA_DBG & 2) ? 0 : SPC); ++i) {  // empty slots: block blk[0] (masked)
                     noc.async_read(sK, ckr, KVB, {.page_id = page_of(blk[i < ns ? i : 0], g)}, {.offset_bytes = i * KVB});
                 }
                 noc.async_read_barrier();
@@ -322,7 +325,34 @@ void kernel_main() {
                 cm.reserve_back(MT);
                 volatile tt_l1_ptr uint32_t* m = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cm.get_write_ptr());
                 constexpr uint32_t ALLOW = 0, BLOCK = ((uint32_t)NEG << 16) | NEG;
-                for (uint32_t rt = 0; rt < (QMODE == 1 ? 1 : RT); ++rt) {
+                if constexpr (QMODE == 2) {
+                    // one row tile, row r = h' * 4 + q: rows q, q+4, ..., q+28 are the same. Compute the 4 queries'
+                    // rows and store each value pair to its 8 rows (4 per face, top and bottom faces)
+                    for (uint32_t j = 0; j < ((QSA_DBG & 1) ? 0 : CT); ++j) {
+                        volatile tt_l1_ptr uint32_t* mt = m + j * 512;
+                        for (uint32_t q = 0; q < 4; ++q) {
+                            const uint32_t pos = Pq + q;
+                            for (uint32_t k = 0; k < 8; ++k) {
+                                const uint32_t sl = j * 8 + k;
+                                uint32_t lo = BLOCK, hi = BLOCK;
+                                if (sl < ns && ((bm[sl] >> q) & 1)) {
+                                    const uint32_t p = blk[sl] * 4;
+                                    lo = (p <= pos ? 0 : NEG) | ((p + 1 <= pos ? 0u : (uint32_t)NEG) << 16);
+                                    hi = (p + 2 <= pos ? 0 : NEG) | ((p + 3 <= pos ? 0u : (uint32_t)NEG) << 16);
+                                }
+                                const uint32_t c = 4 * k;
+                                volatile tt_l1_ptr uint32_t* d = mt + (((c >> 4) * 256 + q * 16 + (c & 15)) >> 1);
+                                for (uint32_t i = 0; i < 4; ++i) {  // rows q + 4i (32 words apart), +256: rows +16
+                                    d[32 * i] = lo;
+                                    d[32 * i + 1] = hi;
+                                    d[32 * i + 256] = lo;
+                                    d[32 * i + 257] = hi;
+                                }
+                            }
+                        }
+                    }
+                } else
+                for (uint32_t rt = 0; rt < ((QSA_DBG & 1) ? 0 : (QMODE == 1 ? 1 : RT)); ++rt) {
                     for (uint32_t rr = 0; rr < 32; ++rr) {
                         const int32_t q = row_query(rt, rr);
                         const uint32_t pos = Pq + (uint32_t)(q < 0 ? 0 : q);
@@ -352,7 +382,7 @@ void kernel_main() {
                 }
                 cm.push_back(MT);
                 cvr.reserve_back(CT * HDT);
-                for (uint32_t i = 0; i < SPC; ++i) {
+                for (uint32_t i = 0; i < ((QSA_DBG & 2) ? 0 : SPC); ++i) {
                     noc.async_read(sV, cvr, KVB, {.page_id = page_of(blk[i < ns ? i : 0], g)}, {.offset_bytes = i * KVB});
                 }
                 noc.async_read_barrier();
