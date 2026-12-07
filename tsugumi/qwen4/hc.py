@@ -51,6 +51,7 @@ class HCKernels:
             c[10 + s_, s_] = 1.0
         self.const = ttnn.from_torch(c.view(1, 1, 14 * 32, 32), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
                                      device=dev, memory_config=_DRAM)
+        self._down_plans = {}
         self.mck = ttnn.ComputeConfigDescriptor()
         self.mck.math_fidelity, self.mck.fp32_dest_acc_en, self.mck.math_approx_mode = \
             ttnn.MathFidelity.HiFi4, True, False
@@ -248,6 +249,75 @@ class HCKernels:
                 kd.defines = list(kd.defines) + [("UPMIX_DBG", env("UPMIX_DBG", None))]
         ttnn.generic_op(ins + [A], prog)
         return A
+
+    def down(self, A, W):
+        """Large-T prefill gated residual down projection (kernels/gr_down_*.cpp): D [1,HC,T,Nt*32] fp32 =
+        A_s @ W_s per stream s. A [1,HC,T,Kt*32] bf16, W [1,HC,Kt*32,Nt*32] (wd4). The cores of stream s are one
+        rectangle of the grid; W_s goes there by multicast (one DRAM read per column tile), each core takes whole
+        row tiles (A read once). ttnn's batched matmul: 0.34 ms at T = 2048 (doc/14)."""
+        HC, T, Kt = A.shape[1], A.shape[2], A.shape[3] // 32
+        Mt, Nt = T // 32, W.shape[-1] // 32
+        assert W.shape[1] == HC and W.shape[2] == Kt * 32 and T % 32 == 0
+        key = (HC, Mt, Kt, Nt, W.dtype)
+        if key not in self._down_plans:
+            g = self.dev.compute_with_storage_grid_size()
+            # HC rectangles: split the grid into gy x gx blocks (HC = 4: 2 x 2 of 5 x 5 on the 11 x 10 grid)
+            by = 2 if HC % 2 == 0 else 1
+            bx = HC // by
+            w, h = g.x // bx, g.y // by
+            rects, rt_w, rt_r, rt_c, coords = [], [], [], [], []
+            for st in range(HC):
+                ox, oy = (st % bx) * w, (st // bx) * h
+                cs = [(ox + i % w, oy + i // w) for i in range(w * h)]
+                nc = len(cs)
+                per, rem = divmod(Mt, nc)
+                noc = [self.dev.worker_core_from_logical_core(ttnn.CoreCoord(x, y)) for x, y in cs]
+                n0, n1 = noc[0], noc[-1]
+                r0 = 0
+                for i, (x, y) in enumerate(cs):
+                    nr = per + (1 if i < rem else 0)
+                    coords.append((x, y))
+                    rt_r.append([st, r0, nr])
+                    rt_w.append([st, r0, nr, i, n0.x, n0.y, n1.x, n1.y, nc - 1] +
+                                [v for j in range(Nt) for v in (noc[j].x, noc[j].y)])
+                    rt_c.append([nr])
+                    r0 += nr
+                rects.append(ttnn.CoreRange(ttnn.CoreCoord(ox, oy), ttnn.CoreCoord(ox + w - 1, oy + h - 1)))
+            cores = ttnn.CoreRangeSet(rects)
+            rmax = max(r[2] for r in rt_r)
+            wtb = _TB[W.dtype]
+            cb = lambda i, n, dt, ps: ttnn.CBDescriptor(total_size=n * ps, core_ranges=cores, format_descriptors=[
+                ttnn.CBFormatDescriptor(buffer_index=i, data_format=dt, page_size=ps)])
+            assert Nt <= nc and Nt + 1 <= 16  # one column per sender core; READY + VALID_n semaphores
+            cbs = [cb(0, max(1, rmax) * Kt, ttnn.bfloat16, 2048), cb(1, Nt * Kt, W.dtype, wtb),
+                   cb(16, 4, ttnn.float32, 4096)]
+            sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=cores, initial_value=0) for i in range(Nt + 1)]
+            self._down_plans[key] = (cores, coords, rt_r, rt_w, rt_c, cbs, sems, wtb)
+        cores, coords, rt_r, rt_w, rt_c, cbs, sems, wtb = self._down_plans[key]
+        D = ttnn.allocate_tensor_on_device(ttnn.Shape([1, HC, T, Nt * 32]), ttnn.float32, ttnn.TILE_LAYOUT, self.dev,
+                                           _DRAM)
+        acc = lambda t: ttnn.TensorAccessorArgs(t).get_compile_time_args()
+        K = lambda src, ct, rt, cfg: ttnn.KernelDescriptor(
+            kernel_source=os.path.join(KDIR, src), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=cores, compile_time_args=ct, runtime_args=rt, config=cfg)
+        aa, wa, da = A.buffer_address(), W.buffer_address(), D.buffer_address()
+        prog = ttnn.ProgramDescriptor(kernels=[
+            K("gr_down_reader.cpp", [Mt, Kt] + acc(A), [(c, [aa] + r) for c, r in zip(coords, rt_r)],
+              ttnn.ReaderConfigDescriptor()),
+            K("gr_down_writer.cpp", [Mt, Kt, Nt, wtb] + acc(W) + acc(D),
+              [(c, [wa, da] + r) for c, r in zip(coords, rt_w)], ttnn.WriterConfigDescriptor()),
+            K("gr_down_compute.cpp", [Kt, Nt], [(c, r) for c, r in zip(coords, rt_c)], self._fid_ck("GR_DOWN_FID")),
+        ], cbs=cbs, semaphores=sems)
+        ttnn.generic_op([A, W, D], prog)
+        return D
+
+    def _fid_ck(self, name, default="HiFi4"):
+        fid = env(name, default)
+        if fid == "HiFi4":
+            return self.mck
+        c = ttnn.ComputeConfigDescriptor()
+        c.math_fidelity, c.fp32_dest_acc_en, c.math_approx_mode = getattr(ttnn.MathFidelity, fid), True, False
+        return c
 
     def _upmix_ck(self):
         fid = env("HC_UPMIX_FID", "HiFi4")

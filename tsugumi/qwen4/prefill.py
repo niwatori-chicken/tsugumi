@@ -123,7 +123,10 @@ class Qwen4LargePrefill(LargePrefill):
         w, k, HC = self.gr[id(gr)], self.eng.cx.kern, self.HC
         o, inj = pend if pend is not None else (None, None)
         h2, R = k.pre(h4, o, inj, self.eng.eps)
-        d4 = self._mmx(h2, w["wd4"], dtype=ttnn.float32)  # [1,HC,T,Rk(+32)]
+        if env("QWEN4_PF_DOWNK", "1") == "1":  # per-stream down with W multicast (kernels/gr_down_*.cpp, doc/14)
+            d4 = k.down(h2, w["wd4"])
+        else:
+            d4 = self._mmx(h2, w["wd4"], dtype=ttnn.float32)  # [1,HC,T,Rk(+32)]
         act, injn = k.gmid(d4, R, gr.Rk // 32, gr.combine, HC)
         ttnn.deallocate(d4)
         if env("QWEN4_PF_UPMIX", "1") == "1":  # up projection fused into the mixing (M not written, doc/14)
