@@ -14,6 +14,7 @@ import ttnn
 
 from ..ops import cache_path
 from .weights import Checkpoint
+from ..env import env
 
 CHUNK = 16  # experts dequantized at a time (float32: 16 x 7.96M x 4 B = 0.5 GB)
 
@@ -65,7 +66,7 @@ def convert_layer(ck, cache, layer, log=print, policy="bfp8"):
 def main():
     model, cache = sys.argv[1], sys.argv[2]
     policy = sys.argv[3] if len(sys.argv) > 3 else "bfp8"
-    torch.set_num_threads(int(os.environ.get("TSUGUMI_CONVERT_THREADS", "8")))
+    torch.set_num_threads(int(env("CONVERT_THREADS", "8")))
     ck = Checkpoint(model)
     layers = sorted({int(k.split(".")[3]) for k in ck.where if ".mlp.experts." in k})
     for i in layers:

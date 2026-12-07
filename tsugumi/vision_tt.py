@@ -22,6 +22,7 @@ import ttnn
 
 from .model import LazySD
 from .ops import has_cache, load_or_convert
+from .env import env
 
 DRAM = ttnn.DRAM_MEMORY_CONFIG
 VP = "model.visual."
@@ -30,7 +31,7 @@ ROWS = 128  # SDPA chunk
 BUCKET = 512  # patch rows padded to a multiple of this: few shapes, all compiled by warmup() before the traces
 
 
-_DBG = os.environ.get("TSUGUMI_VIT_DEBUG") == "1"
+_DBG = env("VIT_DEBUG", None) == "1"
 
 
 def _dbg(dev, msg):

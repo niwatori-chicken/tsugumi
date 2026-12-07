@@ -15,6 +15,7 @@ import torch
 import ttnn
 
 from ..gqa_attn import _cbd, _cores
+from ..env import env
 
 KDIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "kernels")
 PLACEMENTS = {  # 36 cores (logical (x, y)); core c streams from DRAM banks c % 4 and c % 4 + 4
@@ -49,7 +50,7 @@ class InkMoE:
         self.dev, self.E, self.H, self.I, self.gc, self.uc = dev, E, H, I, gc, uc
         self.ring = ring  # weight blocks: tiles per block, blocks in the CB, blocks in flight
         assert 36 % ring[0] == 0 and (ring[0] * ring[1]) % 24 == 0 and ring[2] < ring[1]
-        self.coords = PLACEMENTS[placement or os.environ.get("TSUGUMI_MOE_PLACEMENT", "stride2")]
+        self.coords = PLACEMENTS[placement or env("MOE_PLACEMENT", "stride2")]
         # the long-chunk prefill MoE's second core group: the odd positions of the stride-2 walk
         self.coords2 = [((c * 2 + 1) % 11, (c * 2 + 1) // 11) for c in range(36)]
         assert not set(self.coords2) & set(self.coords)

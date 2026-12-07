@@ -9,6 +9,7 @@ import os
 import numpy as np
 
 import ttnn
+from .env import env
 
 KDIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "kernels")
 
@@ -79,7 +80,7 @@ class MoEGemm:
         A = np.zeros((nc, self.U, 4), dtype=np.int64)
         A[core, rnd] = units[order]
         cnt = np.bincount(core, minlength=nc)
-        if os.environ.get("MOEGEMM_SCHED", "1") == "1":
+        if env("MOEGEMM_SCHED", "1") == "1":
             return self._launch_sched(X, W, Y, Y2, A, cnt, rm, gather)
         A = A.reshape(nc, -1)
         ax, aw, ay = X.buffer_address(), W.buffer_address(), Y.buffer_address()
@@ -91,9 +92,9 @@ class MoEGemm:
         wr = [(c, [ay, cl[j]] + rows[j] + [ay2]) for j, c in enumerate(self.coords)]
         cp = [(c, [cl[j]] + rows[j]) for j, c in enumerate(self.coords)]
         r_ct = [self.Kt, self.Nt, self.NN, self.U, self.wtb, self.RT, int(W.layout == ttnn.ROW_MAJOR_LAYOUT),
-                int(os.environ.get("MOEGEMM_DBG_R", "0")), self.layout, self.dev.dram_grid_size().x]
+                int(env("MOEGEMM_DBG_R", "0")), self.layout, self.dev.dram_grid_size().x]
         r_ct += ttnn.TensorAccessorArgs(X).get_compile_time_args() + ttnn.TensorAccessorArgs(W).get_compile_time_args()
-        w_ct = [self.Nt, self.NN, self.CT, self.RT, int(os.environ.get("MOEGEMM_DBG_W", "0")), int(Y2 is not None),
+        w_ct = [self.Nt, self.NN, self.CT, self.RT, int(env("MOEGEMM_DBG_W", "0")), int(Y2 is not None),
                 self.U] + ttnn.TensorAccessorArgs(Y).get_compile_time_args() + \
             ttnn.TensorAccessorArgs(Y2 if Y2 is not None else Y).get_compile_time_args()
         K = lambda src, cta, rt, cfg: ttnn.KernelDescriptor(
@@ -103,7 +104,7 @@ class MoEGemm:
         prog = ttnn.ProgramDescriptor(kernels=[
             K("moe_gemm_reader.cpp", r_ct, rd, ttnn.ReaderConfigDescriptor()),
             K("moe_gemm_writer.cpp", w_ct, wr, ttnn.WriterConfigDescriptor()),
-            K("moe_gemm_compute.cpp", [self.Kt, self.NN, self.CT, self.RT, int(os.environ.get("MOEGEMM_SKIP", "0"))],
+            K("moe_gemm_compute.cpp", [self.Kt, self.NN, self.CT, self.RT, int(env("MOEGEMM_SKIP", "0"))],
               cp, self.ck),
         ], cbs=self.cbs)
         ttnn.generic_op([X, W, Y] + ([Y2] if Y2 is not None else []), prog)
@@ -147,11 +148,11 @@ class MoEGemm:
         Rt = (gather[1].shape[-2] if gather is not None else X.shape[-2] // 32)
         acc = lambda t: ttnn.TensorAccessorArgs(t).get_compile_time_args()
         r_ct = [self.Kt, self.Nt, self.NN, self.U, self.wtb, self.RT, int(W.layout == ttnn.ROW_MAJOR_LAYOUT),
-                int(os.environ.get("MOEGEMM_DBG_R", "0")), self.layout, self.dev.dram_grid_size().x]
+                int(env("MOEGEMM_DBG_R", "0")), self.layout, self.dev.dram_grid_size().x]
         r_ct += acc(X) + acc(W) + acc(St)
         if gather is not None:
             r_ct += acc(gather[0]) + acc(gather[1])
-        w_ct = [self.Nt, self.NN, self.CT, self.RT, int(os.environ.get("MOEGEMM_DBG_W", "0")), int(Y2 is not None),
+        w_ct = [self.Nt, self.NN, self.CT, self.RT, int(env("MOEGEMM_DBG_W", "0")), int(Y2 is not None),
                 self.U] + acc(Y) + acc(Y2 if Y2 is not None else Y)
         defs = [("ROWMAJ", "1" if rm else "0"), ("SCHED", "1"), ("SW", str(SW)), ("GRID_X", str(self._gx)),
                 ("FUSE", "1" if self.fuse else "0"), ("GATH", "1" if gather is not None else "0"),
@@ -165,7 +166,7 @@ class MoEGemm:
               ([gather[0].buffer_address(), gather[1].buffer_address()] if gather is not None else []),
               ttnn.ReaderConfigDescriptor()),
             K("moe_gemm_writer.cpp", w_ct, [Y.buffer_address(), ay2], ttnn.WriterConfigDescriptor()),
-            K("moe_gemm_compute.cpp", [self.Kt, self.NN, self.CT, self.RT, int(os.environ.get("MOEGEMM_SKIP", "0"))],
+            K("moe_gemm_compute.cpp", [self.Kt, self.NN, self.CT, self.RT, int(env("MOEGEMM_SKIP", "0"))],
               [], self.ck),
         ], cbs=self.cbs + [self._sched_cb] + (self._gath_cbs(wscale) if gather is not None else []))
         ins = [X, W, St] + ([gather[1]] if gather is not None else [])

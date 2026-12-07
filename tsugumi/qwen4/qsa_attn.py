@@ -16,6 +16,7 @@ import torch
 import ttnn
 
 from ..gqa_attn import GQAAttention, _cores
+from ..env import env
 
 KDIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "kernels")
 FP8 = ttnn.DataType.FP8_E4M3
@@ -28,7 +29,7 @@ def kv_cache(dev, nblocks, NKV, HD, block_size=64):
 
 
 def _K(src, ct, rt, cfg, cores):
-    dbg = os.environ.get("QSA_DBG", "0")  # timing experiments (kernels/qsa_attn_*.cpp)
+    dbg = env("QSA_DBG", "0")  # timing experiments (kernels/qsa_attn_*.cpp)
     return ttnn.KernelDescriptor(kernel_source=os.path.join(KDIR, src),
                                  source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=cores,
                                  compile_time_args=ct, runtime_args=rt, config=cfg,
@@ -140,7 +141,7 @@ class QSAAttention(GQAAttention):
     def _ptw(self):
         """Page-table bytes in L1: prefill a window of 512 entries (32K tokens; its CBs are near the L1 limit, and the
         whole table is 15.6 KB at 245K), decode all of it."""
-        return min(self.ptb, 2048) if self.prefill and os.environ.get("QSA_PTW_FULL") != "1" else self.ptb
+        return min(self.ptb, 2048) if self.prefill and env("QSA_PTW_FULL", None) != "1" else self.ptb
 
     def _sel_cbs(self, mc):
         if not self.sel:
@@ -155,7 +156,7 @@ class QSAAttention(GQAAttention):
         self.GH, self.HDT, self.CT, self.S = NH // NKV, HD // 32, chunk_tiles, 1
         # selection: units of 4 queries (4 x 8 heads = one row tile, QMODE 2): the union of 4 queries' blocks is ~1.5x
         # one query's, of 32 queries' ~3x (doc/14); dense: units of 32 queries (QMODE 1)
-        self.q4 = self.sel and self.GH == 8 and os.environ.get("QSA_PF_Q4", "1") == "1"
+        self.q4 = self.sel and self.GH == 8 and env("QSA_PF_Q4", "1") == "1"
         self.RT = 1 if self.q4 else self.GH
         self.qmode = 2 if self.q4 else 1
         self.posb = 32
@@ -290,7 +291,7 @@ _SHARED = {}  # (device id, kind, T) -> FP8KVWrite / QSAAttention, shared by eve
 
 def use_fp8_kv():
     """QWEN4_KV=fp8 (default): this file's cache and kernels; bf16tile: the shared AttnDecode (bfp8 tiles)."""
-    return os.environ.get("QWEN4_KV", "fp8") == "fp8"
+    return env("QWEN4_KV", "fp8") == "fp8"
 
 
 class Qwen4Attn(AttnDecode):
@@ -379,7 +380,7 @@ class Qwen4Attn(AttnDecode):
         """idx: the top-512 ids of the chunk's rows (Indexer.prefill), None: dense."""
         T = q.shape[2]
         sel = idx is not None
-        kind = ("aps4" if os.environ.get("QSA_PF_Q4", "1") == "1" else "aps") if sel else "ap"
+        kind = ("aps4" if env("QSA_PF_Q4", "1") == "1" else "aps") if sel else "ap"
         a = self._shared(kind, T, lambda: QSAAttention(
             self.dev, T, NH=self.NH, NKV=self.NKV, HD=self.HD, nblocks=self.nb, prefill=True, sel=sel))
         # [1, NH, T, HD], or with the 4-query units [1, 1, T, NH * HD] (the shared instance's buffer)

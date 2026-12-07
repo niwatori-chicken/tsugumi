@@ -19,6 +19,7 @@ import torch
 import ttnn
 
 from .qsa_attn import RowWrite, _K, _cb, _cores
+from ..env import env
 
 NEG = -29952.0
 
@@ -132,7 +133,7 @@ def needs_select(pos, T):
 
 def use_qsa():
     """QWEN4_QSA=1 (default): the indexer selects the blocks; 0: dense attention over the whole context."""
-    return os.environ.get("QWEN4_QSA", "1") == "1"
+    return env("QWEN4_QSA", "1") == "1"
 
 
 def mean_matrix(T):
@@ -281,7 +282,7 @@ class Indexer:
         # at the end
         qs = ttnn.slice(y, (0, 0, 0, 0), (1, 1, T, NIH * IHD), memory_config=_DRAM)
         ttnn.deallocate(y)
-        if os.environ.get("QWEN4_IDX_Q_PAD") == "1":  # the old layout (A/B checks)
+        if env("QWEN4_IDX_Q_PAD", None) == "1":  # the old layout (A/B checks)
             q = ttnn.reshape(ttnn.typecast(qs, ttnn.float32), (1, T, NIH, IHD), memory_config=_DRAM)
             qn = self._norm(q, self.q_norm_s, _DRAM)
             c4, s4 = (ttnn.reshape(t, (1, T, NIH, IHD), memory_config=_DRAM) for t in (qcos, qsin))

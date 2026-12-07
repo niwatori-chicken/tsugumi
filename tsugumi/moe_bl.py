@@ -17,6 +17,7 @@ import torch
 import ttnn
 
 from .moe_dec import KDIR, MoEDecodeExperts
+from .env import env
 
 _L1 = ttnn.L1_MEMORY_CONFIG
 _DRAM = ttnn.DRAM_MEMORY_CONFIG
@@ -90,7 +91,7 @@ def bank_cores(dev, M):
 
 
 class MoEDecodeBL(MoEDecodeExperts):
-    def __init__(self, dev, H, I, E, k, T, M=int(os.environ.get("MOEBL_M", "2")), blk=32, maxf=2, shared_in=False):
+    def __init__(self, dev, H, I, E, k, T, M=int(env("MOEBL_M", "2")), blk=32, maxf=2, shared_in=False):
         super().__init__(dev, H, I, E, k, T)
         # shared_in: the shared expert is expert E of the weights and one more slot of every step (gate/up reader:
         # weight sigmoid(logit column E) per row); needs the top k in the kernel
@@ -122,7 +123,7 @@ class MoEDecodeBL(MoEDecodeExperts):
         self.dck.math_approx_mode = False
         self.dck.dst_full_sync_en = self.nn_max > 4
         # T <= 8: x and A as [TT, 32] tiles, tiny-tile matmuls (custom_mm_block)
-        self.TT = next((t for t in (1, 2, 4, 8) if t >= T), 0) if os.environ.get("MOEBL_TINY", "1") == "1" else 0
+        self.TT = next((t for t in (1, 2, 4, 8) if t >= T), 0) if env("MOEBL_TINY", "1") == "1" else 0
 
     def _tcb(self, i, n):
         """bf16 CB of n [TT, 32] tiles (32x32 when TT = 0)"""
@@ -154,11 +155,11 @@ class MoEDecodeBL(MoEDecodeExperts):
                self._cb(6, 1, ttnn.bfloat16, 2048), self._cb(7, 1, ttnn.bfloat16, 2048)]
         dfs = self._dfs((("ROUTE_IN", "1" if wts is None else "0"), ("ROLE_NOC", self.role_noc),
                          ("SHARED_IN", "1" if self.shared_in else "0"),
-                         ("MOEBL_NOREAD", os.environ.get("MOEBL_NOREAD", "0"))))
+                         ("MOEBL_NOREAD", env("MOEBL_NOREAD", "0"))))
         prog = ttnn.ProgramDescriptor(kernels=[
             self._kernel("moe_bl_gu_reader.cpp", r_ct, rd, ttnn.ReaderConfigDescriptor(), dfs),
             self._kernel("moe_bl_gu_writer.cpp", w_ct, [A.buffer_address()], ttnn.WriterConfigDescriptor(), dfs),
-            self._kernel("moe_bl_gu_compute.cpp", [Kt, self.TT, int(os.environ.get("MOEBL_DBG_C", "0"))], [], self.ck)],
+            self._kernel("moe_bl_gu_compute.cpp", [Kt, self.TT, int(env("MOEBL_DBG_C", "0"))], [], self.ck)],
             cbs=cbs, semaphores=[ttnn.SemaphoreDescriptor(id=0, core_ranges=self.cores, initial_value=0)])
         ttnn.generic_op(ins, prog)
         return A

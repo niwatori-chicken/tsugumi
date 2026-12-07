@@ -13,7 +13,7 @@ import ttnn
 from .env import env
 
 TILE = 32
-ROWS_LINEAR = os.environ.get("TSUGUMI_ROWS_LINEAR", "1") == "1"  # M > 128: 2D matmul (see DecodeLinear)
+ROWS_LINEAR = env("ROWS_LINEAR", "1") == "1"  # M > 128: 2D matmul (see DecodeLinear)
 
 
 def _in0_grid(k_tiles, max_cores=64, cores=None):

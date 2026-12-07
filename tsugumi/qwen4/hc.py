@@ -17,6 +17,7 @@ import torch
 import ttnn
 
 from ..ops import DecodeLinear, has_cache, load_or_convert
+from ..env import env
 
 _L1 = ttnn.L1_MEMORY_CONFIG
 _DRAM = ttnn.DRAM_MEMORY_CONFIG
@@ -116,8 +117,8 @@ class HCKernels:
         of the unnormalized h' with the sums of squares. -> (P [1,1,G*32,Nt*32] fp32, SQ [1,1,G*32,32], h' or None)."""
         Kt_all, Nt = W.shape[-2] // 32, W.shape[-1] // 32
         NN, G = self.plan(Kt_all, Nt, max_nn=3)  # + the SQ tile: 4 fp32 dst tiles
-        if os.environ.get("HC_PD_G"):  # (experiments)
-            G = int(os.environ["HC_PD_G"])
+        if env("HC_PD_G", None):  # (experiments)
+            G = int(env("HC_PD_G", None))
         Kt = Kt_all // G
         assert Ht % Kt == 0, (Ht, Kt)
         inj = O is not None
@@ -225,7 +226,7 @@ class HCKernels:
         [Kt*32, HC*H] (column tile s*Ht + j), HN [1,HC,T,H] unnormalized (hc_pre), NW [1,1,HC*32,H], R [1,HC,T,32]."""
         T, Ht, Kt = HN.shape[-2], HN.shape[-1] // 32, ACT.shape[-1] // 32
         TT = T // 32
-        JB = JB or int(os.environ.get("HC_UPMIX_JB", "2"))  # 2: 1.12 ms a GR, 4: 1.18, 8: 1.27, 1: 1.30
+        JB = JB or int(env("HC_UPMIX_JB", "2"))  # 2: 1.12 ms a GR, 4: 1.18, 8: 1.27, 1: 1.30
         assert Ht % JB == 0 and WU.shape[-1] == HC * Ht * 32 and T % 32 == 0
         nc = min(self.nc, (Ht // JB) * TT)
         wdt = WU.dtype
@@ -242,14 +243,14 @@ class HCKernels:
             self._k("hc_upmix_writer.cpp", [Ht, TT, nc, JB] + acc(A), [A.buffer_address()],
                     ttnn.WriterConfigDescriptor()),
             self._k("hc_upmix_compute.cpp", [Ht, TT, HC, nc, Kt, JB], [], self._upmix_ck())], cbs=cbs)
-        if os.environ.get("UPMIX_DBG", "0") != "0":
+        if env("UPMIX_DBG", "0") != "0":
             for kd in prog.kernels:
-                kd.defines = list(kd.defines) + [("UPMIX_DBG", os.environ["UPMIX_DBG"])]
+                kd.defines = list(kd.defines) + [("UPMIX_DBG", env("UPMIX_DBG", None))]
         ttnn.generic_op(ins + [A], prog)
         return A
 
     def _upmix_ck(self):
-        fid = os.environ.get("HC_UPMIX_FID", "HiFi4")
+        fid = env("HC_UPMIX_FID", "HiFi4")
         if fid == "HiFi4":
             return self.mck
         c = ttnn.ComputeConfigDescriptor()

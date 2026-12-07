@@ -14,6 +14,7 @@ import os
 
 import numpy as np
 import torch
+from ..env import env
 
 PLE_PREFIX = "model.language_model.layers.1.ple."
 SHARD_PREFIX = PLE_PREFIX + "ple_embedding.ngram_embedding.shard_"
@@ -126,13 +127,13 @@ class Int8Table:
         meta = json.load(open(os.path.join(path, "ngram.json")))
         self.N, self.D = meta["rows"], meta["dim"]
         self.fd = os.open(os.path.join(path, "ngram_int8.bin"), os.O_RDONLY)
-        if os.environ.get("QWEN4_NGRAM_RANDOM", "1") == "1":  # no readahead around each 128 B row (random reads)
+        if env("QWEN4_NGRAM_RANDOM", "1") == "1":  # no readahead around each 128 B row (random reads)
             os.posix_fadvise(self.fd, 0, 0, os.POSIX_FADV_RANDOM)
         self.s = torch.from_numpy(np.fromfile(os.path.join(path, "ngram_scale.f16"), dtype=np.float16))
         assert len(self.s) == self.N
         self.threads = threads
         self.pool = ThreadPoolExecutor(threads)
-        self.native = _native_gather() if os.environ.get("QWEN4_NGRAM_NATIVE", "1") == "1" else None
+        self.native = _native_gather() if env("QWEN4_NGRAM_NATIVE", "1") == "1" else None
         self.cold = 0  # rows read from the SSD (native path)
 
     def _read(self, rs):
@@ -172,7 +173,7 @@ class Int8Table:
         if self.native is not None and flat.numel() >= 1024:  # prefill chunks (decode steps: the pool below)
             r64 = flat.to(torch.int64).contiguous()
             q = torch.empty(len(r64), self.D, dtype=torch.int8)
-            self.cold += self.native(self.fd, r64.data_ptr(), len(r64), self.D, q.data_ptr(), int(os.environ.get("QWEN4_NGRAM_THREADS", "32")))
+            self.cold += self.native(self.fd, r64.data_ptr(), len(r64), self.D, q.data_ptr(), int(env("QWEN4_NGRAM_THREADS", "32")))
             return (q.float() * self.s[flat].float()[:, None]).view(rows.shape[0], -1)
         fl = flat.tolist()
         buf, miss = self._read_cached(fl) if _preadv2 is not None else (bytearray(len(fl) * self.D), range(len(fl)))

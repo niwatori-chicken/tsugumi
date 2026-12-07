@@ -348,7 +348,7 @@ class MoEDecode:
         nc = len(g.coords)
         assert g.U == d.U and g.nr_max == d.nr_max
         assert max(g.max_units(Rm, E), d.max_units(Rm, E)) <= nc * g.U, "raise MoEGemm U"
-        mc = _os.environ.get("MOE_ROUTE_MC", "1") == "1"  # C + 2 cores (moe_route_mc.cpp); 0: one core
+        mc = env("MOE_ROUTE_MC", "1") == "1"  # C + 2 cores (moe_route_mc.cpp); 0: one core
         TT = T // 32
         C = max(c for c in range(1, 17) if TT % c == 0) if mc else 1
         mk = lambda mem, *s: ttnn.allocate_tensor_on_device(ttnn.Shape(list(s)), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT,
@@ -380,7 +380,7 @@ class MoEDecode:
             kernel_source=_os.path.join(kd, "moe_route_mc.cpp" if mc else "moe_route.cpp"),
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=core, compile_time_args=ct, common_runtime_args=crt, config=ttnn.ReaderConfigDescriptor(),
-            defines=[("ROUTE_SKIP", _os.environ.get("ROUTE_SKIP", "0")), ("GRID_X", str(gx))])],
+            defines=[("ROUTE_SKIP", env("ROUTE_SKIP", "0")), ("GRID_X", str(gx))])],
             cbs=[ttnn.CBDescriptor(total_size=scratch, core_ranges=core, format_descriptors=[
                 ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.uint32, page_size=4096)])],
             semaphores=sems)
@@ -406,7 +406,7 @@ class MoEDecode:
         kern = lambda src, ct, rt, cfg: ttnn.KernelDescriptor(
             kernel_source=_os.path.join(kd, src), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=cores, compile_time_args=ct, common_runtime_args=rt,
-            defines=[("GRID_X", str(g.x)), ("PFC_DBG", _os.environ.get("PFC_DBG", "0"))], config=cfg)
+            defines=[("GRID_X", str(g.x)), ("PFC_DBG", env("PFC_DBG", "0"))], config=cfg)
         cb = lambda i, n, dt, ps: ttnn.CBDescriptor(total_size=n * ps, core_ranges=cores, format_descriptors=[
             ttnn.CBFormatDescriptor(buffer_index=i, data_format=dt, page_size=ps)])
         return g.x * g.y, kern, cb
@@ -438,7 +438,7 @@ class MoEDecode:
         assert add is None or tiled
         import os as _os
         H, k = self.H, self.k
-        CW = int(_os.environ.get("PFC_CW", "512"))  # columns of a block (rows read as CW*2 bytes; 256: 431 -> 387 us)
+        CW = int(env("PFC_CW", "512"))  # columns of a block (rows read as CW*2 bytes; 256: 431 -> 387 us)
         PT = CW // 32  # 2 KB pseudo-tiles of a slot's [32, CW] block (a multiple of 4)
         TT, NB = T // 32, H // CW
         g = self.dev.compute_with_storage_grid_size()
@@ -451,7 +451,7 @@ class MoEDecode:
         kern = lambda src, ct, rt, cfg: ttnn.KernelDescriptor(
             kernel_source=_os.path.join(kd, src), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=cores, compile_time_args=ct, common_runtime_args=rt,
-            defines=[("GRID_X", str(g.x)), ("PFC_DBG", _os.environ.get("PFC_DBG", "0")),
+            defines=[("GRID_X", str(g.x)), ("PFC_DBG", env("PFC_DBG", "0")),
                      ("PFC_NOW", "1" if now else "0"), ("PFC_TILE", "1" if tiled else "0"),
                      ("PFC_ADD", "1" if add is not None else "0")],
             config=cfg)
@@ -563,7 +563,7 @@ class MoEDecode:
         me = self.dec.get(T)
         if me is None:
             if self.bl:
-                sh = self.shared_in and T <= int(os.environ.get("MOEDEC_ROUTE_MAX", "8"))  # top k in the kernel
+                sh = self.shared_in and T <= int(env("MOEDEC_ROUTE_MAX", "8"))  # top k in the kernel
                 me = MoEDecodeBL(self.dev, self.H, self.I, self.E, self.k, T, shared_in=sh)
             else:
                 me = MoEDecodeExperts(self.dev, self.H, self.I, self.E, self.k, T)

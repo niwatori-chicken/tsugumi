@@ -12,6 +12,7 @@ import os
 
 import torch
 import ttnn
+from .env import env
 
 KDIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "kernels")
 _L1 = ttnn.L1_MEMORY_CONFIG
@@ -47,7 +48,7 @@ class MoEDecodeExperts:
                                                     fp32_dest_acc_en=True, packer_l1_acc=True)
         # top k in the kernel (every core, every row: ~4-6 us a row on the RISC-V) only for small T; larger T use
         # ttnn.topk + softmax and pass their tiles
-        self.route_in = T <= int(os.environ.get("MOEDEC_ROUTE_MAX", "8"))
+        self.route_in = T <= int(env("MOEDEC_ROUTE_MAX", "8"))
         self.route = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, 32, 32]), ttnn.bfloat16, ttnn.TILE_LAYOUT,
                                                     dev, _L1)  # raw page: uint16 U, then the U experts
 
@@ -67,7 +68,7 @@ class MoEDecodeExperts:
     def gate_up(self, x, lg, w_gu, A, wts=None):
         Kt, Nt, NN = self.H // 32, 2 * self.I // 32, self.nn_gu
         acc = lambda t: ttnn.TensorAccessorArgs(t).get_compile_time_args()
-        r_ct = [Kt, Nt, NN, self.T, self.k, self.E, self.nc, self.wtb, int(os.environ.get("MOEDEC_DBG_R", "0"))] + acc(x) + acc(w_gu) + acc(lg) + acc(self.route)
+        r_ct = [Kt, Nt, NN, self.T, self.k, self.E, self.nc, self.wtb, int(env("MOEDEC_DBG_R", "0"))] + acc(x) + acc(w_gu) + acc(lg) + acc(self.route)
         w_ct = [Nt // 2, NN, self.T, self.k, self.E, self.nc] + acc(A)
         ax, aw, al, ar, aa = (t.buffer_address() for t in (x, w_gu, lg, self.route, A))
         rd, wr, cp = [ax, aw, al, ar], [aa], []
@@ -84,14 +85,14 @@ class MoEDecodeExperts:
         prog = ttnn.ProgramDescriptor(kernels=[
             self._kernel("moe_dec_gu_reader.cpp", r_ct, rd, ttnn.ReaderConfigDescriptor(), dfs),
             self._kernel("moe_dec_gu_writer.cpp", w_ct, wr, ttnn.WriterConfigDescriptor(), dfs),
-            self._kernel("moe_dec_gu_compute.cpp", [Kt, NN, int(os.environ.get("MOEDEC_SKIP", "0"))], cp, self.ck)], cbs=cbs)
+            self._kernel("moe_dec_gu_compute.cpp", [Kt, NN, int(env("MOEDEC_SKIP", "0"))], cp, self.ck)], cbs=cbs)
         ttnn.generic_op(ins, prog)
         return A
 
     def down(self, A, w_dn, out):
         Kt, Nt, NN = self.I // 32, self.H // 32, self.nn_dn
         acc = lambda t: ttnn.TensorAccessorArgs(t).get_compile_time_args()
-        r_ct = [Kt, Nt, NN, self.T, self.k, self.E, self.wtb, int(os.environ.get("MOEDEC_DBG_DN", "0")), self.G] + acc(A) + acc(w_dn) + acc(self.route)
+        r_ct = [Kt, Nt, NN, self.T, self.k, self.E, self.wtb, int(env("MOEDEC_DBG_DN", "0")), self.G] + acc(A) + acc(w_dn) + acc(self.route)
         w_ct = [NN, Nt, self.G] + acc(out)
         aa, aw, ai, ao = (t.buffer_address() for t in (A, w_dn, self.route, out))
         rd, wr, cp = [aa, aw, ai], [ao], []
