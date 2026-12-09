@@ -202,17 +202,55 @@ TSUGUMIサーバーが起動時に読み取る環境変数
 
 Qwen4-35B-A3B (35B の MoE、256 エキスパート中 8 + 共有 1、GDN 3 層 + 注意 1 層の繰り返し 40 層) にも対応しています。
 `TSUGUMI_MODEL_DIR` の `config.json` の `model_type` が `qwen4_moe` なら、サーバーは自動で Qwen4 用のエンジン
-(`tsugumi/qwen4/`) を使います。
+(`tsugumi/qwen4/`) を使います。Qwen3.8-27B と同じ venv・tt-metal で動き、追加で入れるものはありません。
+
+### 準備 (初回だけ)
+
+ディスクは合わせて約 160GB 使います (チェックポイント約 114GB、変換済み重み約 22GB、n-gram 表約 20GB)。
+
+1. **チェックポイントを用意する。** 公式の BF16 チェックポイント (33 分割、約 114GB。視覚エンコーダ込み) をダウンロードし、
+   そのディレクトリを `TSUGUMI_MODEL_DIR` にします。トークナイザはチェックポイントに同梱の `tokenizer-compat/`
+   (transformers 用の互換版) を読むので、`trust_remote_code` は要りません。
+2. **n-gram 埋め込み表を変換する (約 6 分)。** Qwen4 は層 1 に n-gram 埋め込みを持っています。表は 1.6 億行 × 128 次元で、
+   BF16 のままだと 41GB あり、ホストの RAM にもカードにも載りません。1 トークンで使うのは 16 行だけなので、tsugumi は表を
+   int8 (行ごとに fp16 のスケール、誤差約 0.6%、約 20GB) に変換してディスクに置き、推論中に必要な行だけをホストで読みます。
+   prefill では 1 チャンク (2,048 トークン) で約 3.2 万回のランダム読みになるので、置き場所は SSD にしてください
+   (HDD だと prefill が大きく遅くなります)。
+
+   ```bash
+   export TSUGUMI_MODEL_DIR=/path/to/Qwen4-35B-A3B
+   python scripts/convert_qwen4_ngram.py /path/to/qwen4-ngram    # ngram_int8.bin と ngram_scale.f16 ができる
+   ```
+
+   変換先は起動時に `TSUGUMI_QWEN4_NGRAM` で指定します (指定しないと開発者の環境のパスを探しに行くので、必ず設定してください)。
+3. **重みの変換は初回の起動で自動に行われます。** チェックポイントの BF16 を bfp4 (GDN の入出力と注意の射影は bfp8) に変換し、
+   `TSUGUMI_CACHE_DIR` に保存します (約 22GB、約 12 分)。2 回目からはそれを読むだけで、起動は 2〜3 分です
+   (重みが OS のページキャッシュに残っていれば 30 秒ほど)。
+
+### 起動
 
 ```bash
-# 公式の BF16 チェックポイント (約 114GB) を MODEL_DIR に置く
+source /path/to/venv/bin/activate
+export TT_METAL_HOME=/path/to/tt-metal PYTHONPATH=/path/to/tt-metal
 export TSUGUMI_MODEL_DIR=/path/to/Qwen4-35B-A3B
-export TSUGUMI_CACHE_DIR=/path/to/tsugumi_cache/Qwen4-35B-A3B   # 変換済み重み (初回に作られる、約 22GB)
-# 層 1 の n-gram 埋め込み表 (BF16 41GB) を int8 (約 20GB) に変換する。推論中は SSD から行ごとに読むので速いディスクに置く
-python scripts/convert_qwen4_ngram.py /path/to/qwen4-ngram
+export TSUGUMI_CACHE_DIR=/path/to/tsugumi_cache/Qwen4-35B-A3B
 export TSUGUMI_QWEN4_NGRAM=/path/to/qwen4-ngram
-./run_server.sh --port 8010                                     # 既定の --max-seq は 262144
+./run_server.sh --port 8010
 ```
+
+- 既定の `--max-seq` はモデルの上限の 262,144 トークンです。KV (FP8) とインデクサのキャッシュを最初に確保するので、
+  短い会話しかしなくても DRAM の使用量は変わりません (起動後の空きは約 1.9GiB)。
+- 起動ログの「ready in ...」が出たら使えます。別のマシンから使うときは `--host` と API キーを設定してください
+  ([認証](#認証-別のマシンから使うとき))。
+
+試す (思考ありにするときは `reasoning_effort` を付けます。付けなければ思考なしです):
+
+```bash
+curl -s http://127.0.0.1:8010/v1/chat/completions -H 'content-type: application/json' \
+  -d '{"messages": [{"role": "user", "content": "17 × 23 はいくつ？"}], "reasoning_effort": "low"}'
+```
+
+### 速度と機能
 
 | | 速度 (P100A) |
 |---|---|
