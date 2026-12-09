@@ -2,7 +2,7 @@
 row (absmax / 127), for host-side row lookups from the SSD (doc/14). Relative error per row ~0.6% (FP8 e4m3 with a
 row scale: ~2.6%).
 
-  python scripts/convert_qwen4_ngram.py [OUT_DIR=/home/ni/models/qwen4-35b-a3b-ngram]
+  TSUGUMI_MODEL_DIR=<Qwen4-35B-A3B> python scripts/convert_qwen4_ngram.py [OUT_DIR=/home/ni/models/qwen4-35b-a3b-ngram]
 
 Writes OUT_DIR/ngram_int8.bin ([N, 128] int8) and OUT_DIR/ngram_scale.f16 ([N] fp16), shard by shard."""
 import os as _os, sys as _sys
@@ -17,7 +17,9 @@ import numpy as np
 import torch
 from safetensors import safe_open
 
-MODEL = "/mnt/HDD/qwen4-35b-a3b"
+from tsugumi.env import env  # noqa: E402
+
+MODEL = env("MODEL_DIR", "/mnt/HDD/qwen4-35b-a3b")  # TSUGUMI_MODEL_DIR
 OUT = sys.argv[1] if len(sys.argv) > 1 else "/home/ni/models/qwen4-35b-a3b-ngram"
 PRE = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_"
 

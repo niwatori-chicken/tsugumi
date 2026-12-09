@@ -2,7 +2,7 @@
 
 名前はツグミ (*Turdus eunomus*) に由来します。冬になるとシベリアから海を越えて日本に渡ってくる、身近な小さな鳥です。
 
-Qwen3.8-27BやInkling 2 Miniのような30BクラスのLLMを **P100A 1 枚 (28GB、448GB/s) / P150A 1 枚 (32GB、512GB/s)** でできるだけ速く動かすためのtt-metal / ttnn 上に構築された推論エンジンです。
+Qwen3.8-27B、Qwen4-35B-A3B、Inkling 2 Miniのような30BクラスのLLMを **P100A 1 枚 (28GB、448GB/s) / P150A 1 枚 (32GB、512GB/s)** でできるだけ速く動かすためのtt-metal / ttnn 上に構築された推論エンジンです。
 
 HTTP経由でOpenAI 互換サーバーとして使うことができます。
 
@@ -198,6 +198,45 @@ TSUGUMIサーバーが起動時に読み取る環境変数
 
 デバッグ用の環境変数については、[debugging.md](./debugging.md)に記載しています。
 
+## Qwen4-35B-A3B
+
+Qwen4-35B-A3B (35B の MoE、256 エキスパート中 8 + 共有 1、GDN 3 層 + 注意 1 層の繰り返し 40 層) にも対応しています。
+`TSUGUMI_MODEL_DIR` の `config.json` の `model_type` が `qwen4_moe` なら、サーバーは自動で Qwen4 用のエンジン
+(`tsugumi/qwen4/`) を使います。
+
+```bash
+# 公式の BF16 チェックポイント (約 114GB) を MODEL_DIR に置く
+export TSUGUMI_MODEL_DIR=/path/to/Qwen4-35B-A3B
+export TSUGUMI_CACHE_DIR=/path/to/tsugumi_cache/Qwen4-35B-A3B   # 変換済み重み (初回に作られる、約 22GB)
+# 層 1 の n-gram 埋め込み表 (BF16 41GB) を int8 (約 20GB) に変換する。推論中は SSD から行ごとに読むので速いディスクに置く
+python scripts/convert_qwen4_ngram.py /path/to/qwen4-ngram
+export TSUGUMI_QWEN4_NGRAM=/path/to/qwen4-ngram
+./run_server.sh --port 8010                                     # 既定の --max-seq は 262144
+```
+
+| | 速度 (P100A) |
+|---|---|
+| デコード | **約 70〜77 tok/s** (`scripts/bench_decode.py --qwen4` の 11 本: 合計 73.0、平均 77.2 tok/s) |
+| 短いプロンプトの応答開始 | **約 0.17 秒** (34 トークン)。会話の 2 ターン目は約 0.13 秒 |
+| prefill | 3.2 万トークン 8.0 秒 (**4,003 tok/s**)、12.7 万 40.9 秒 (3,109 tok/s)、24.6 万 90.7 秒 (2,707 tok/s)、26.1 万 97.9 秒 (2,664 tok/s) |
+| 最大文脈 | **262,144 トークン** (KV は FP8。起動時の DRAM の空き約 1.9GiB) |
+| 「干し草山」テスト | 3.2 万〜26.1 万トークン、深さ 10% / 90% で 8/8 正解 |
+
+- 重み: 基本は bfp4。GDN の入出力と注意の qkv / o の射影は bfp8 (`TSUGUMI_QWEN4_PREC` で変更可)。
+- Qwen Sparse Attention (QSA): インデクサが 4 トークンを 1 ブロックとして採点し、上位 512 ブロックと末尾だけに attend します。
+  文脈 2,051 トークン以下では密な attention と一致します。長い文脈の prefill は 4 クエリ単位で選んだブロックの和集合に
+  attend する自作カーネルです。
+- ゲート付き残差 (4 本の残差、1 層に 2 か所)、n-gram 埋め込み、MTP の投機的デコード、会話の再利用 (前回のプロンプト + 返答、
+  またはアシスタントのターン開始位置のスナップショット) に対応しています。
+- 思考: リクエストの `reasoning_effort` (`none` / `minimal` / `low` / `medium` / `high` / `xhigh`) か
+  `chat_template_kwargs.reasoning_effort` (テンプレートの `xhigh` / `high` / `low` / `off` に対応づけます。`minimal` → `low`、
+  `medium` → `high`、`none` → `off`)。`enable_thinking` も使えます。どれもないときは思考なし (`--reasoning-effort` で既定を変更)。
+  思考は `reasoning_content` に分けて返します。
+- サンプリングの既定 (`temperature` がないとき): generation_config.json の temperature 1.0、top_p 0.95、top_k 20。
+- トークナイザはモデル付属の `tokenizer-compat/` (transformers 用の互換版。`trust_remote_code` は使いません) を使います。
+  モデル付属の説明のとおり、内容に制御トークンの文字列を含む場合などは、公式のトークナイザとトークン ID が一致しないことがあります。
+- 未対応: 画像入力 (視覚エンコーダは未移植)、`TSUGUMI_BATCH` (同時処理)。
+
 ## Inkling 2 Mini
 
 [thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) (26.4B の MoE、128 エキスパート中 8、
@@ -316,6 +355,7 @@ export TSUGUMI_CACHE_DIR=/path/to/tsugumi_cache/inkling   # 変換済み重み (
 | `tsugumi/board.py` | ボードの温度・電力・ファン (`tt-smi -s` を定期的に読む、`/health` の `board`) |
 | `tsugumi/prefill.py`、`tsugumi/conv_kernel.py`、`tsugumi/page_copy.py` | 大きい T の prefill、因果 conv カーネル、ページコピー |
 | `kernels/*.cpp` | 自作カーネル (generic_op で起動) |
+| `tsugumi/qwen4/` | Qwen4-35B-A3B: エンジン (`engine.py`)、ゲート付き残差と PLE (`hc.py`)、QSA のインデクサと注意 (`indexer.py`、`qsa_attn.py`)、n-gram 埋め込みの表引き (`ngram.py`)、MTP (`mtp.py`)、大きい T の prefill (`prefill.py`) |
 | `tsugumi/inkling/` | Inkling 2 Mini: 設定 (`config.py`)、チェックポイントの読み込みと NVFP4 / MXFP8 の復号 (`weights.py`、`convert.py`)、CPU 参照実装 (`ref.py`)、デコード (`engine.py`)、512 トークンずつの prefill (`prefill.py`)、生成ループと会話の再利用 (`generator.py`)、チャット形式 (`chat.py`) |
 | `server.py` | OpenAI 互換サーバー |
 | `run_server.sh` | サーバーの起動とハング後の自動復帰 (デバイスのリセット → 再起動) |
