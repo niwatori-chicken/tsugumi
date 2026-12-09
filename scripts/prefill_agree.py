@@ -15,7 +15,7 @@ try:
     eng = Qwen35Engine(dev, MODEL, Precision("bfp4"), f"{CACHE}/bfp4", max_seq=16384, log=lambda *a: None)
     eng.init_spec(4, mtp=True); eng.init_prefill(32); eng.capture_all(); eng.reset_spec()
     rec = []; orig = eng.run_spec
-    def wrap(chunk, pos, a):
+    def wrap(chunk, pos, a, host=True):  # needs every chunk's argmax: always read back
         am = orig(chunk, pos, a); rec.extend(am[:len(chunk)]); return am
     eng.run_spec = wrap
     # prefill in two calls with an unaligned split to exercise the alignment path

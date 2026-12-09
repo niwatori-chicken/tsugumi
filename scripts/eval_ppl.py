@@ -44,7 +44,7 @@ def main():
         orig = eng.run_spec
         rows = []
 
-        def wrap(chunk, pos, ap_):
+        def wrap(chunk, pos, ap_, host=True):  # every chunk's logits are read here (prefill_spec passes host)
             am = orig(chunk, pos, ap_)
             lg = ttnn.to_torch(eng.last_spec[0])[0, 0, : len(chunk), :V].float()
             rows.append(lg)
