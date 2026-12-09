@@ -205,3 +205,12 @@
     - 数が多い (100 前後)。製品の設定・実験の切り替え・カーネルのデバッグ (`QSA_DBG` など) が同じ名前空間に混ざっている。
     - 既定値が呼び出しごとに散らばっていて、一覧がない (README・debugging.md の表は手書き)。
     - モデル別 (`QWEN4_*`、`MOE_*`、Inkling) の接頭辞の付け方が不統一。決着した実験の切り替えは消してよいものが多い。
+
+- [ ] **11. tt-metal / ttnn を 0.83 に移行する** (2026-12-09、いずれ必要とユーザー判断)
+  - 今は `~/tt-metal` のソースビルド (`v0.79.0-dev20260916-3-g5f02a6718f4`) を venv に editable で入れて使っている (`create_venv.sh --python-version 3.12`)。
+  - 2026-12-09、venv に PyPI の ttnn 0.83.0 が入ってしまったときに試した結果:
+    - 重みの読み込みとデコードの準備は通った。
+    - 自作カーネルのコンパイルで止まった。`kernels/hc_pre_compute.cpp` の `copy_tile_to_dst_init_short`、`mul_tiles_init` が未宣言。
+    - 計算 API の名前が変わっているので、`kernels/*.cpp` (数十本) を全部見直す必要がある。
+  - 移行後は、全モデル (Qwen3.8-27B、Qwen3.6、Qwen4、Inkling) の速度・PPL・干し草山テスト・`test_reuse` をやり直す。
+  - transformers も 5.12 → 5.2x になる。Qwen4 の `tokenizer-compat` は 5.24 で確認されたもの。
